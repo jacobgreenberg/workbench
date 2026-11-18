@@ -257,7 +257,7 @@ func speechTextSelfCheck() {
         assert(SpeechText.latest(f) == "Near.", "latest near")
     }
 
-    func e(_ k: TranscriptEntry.Kind, _ t: String) -> TranscriptEntry { .init(kind: k, text: t, time: nil) }
+    func e(_ k: TranscriptEntry.Kind, _ t: String) -> TranscriptEntry { .init(kind: k, text: t) }
     let ask = #"AskUserQuestion {"questions":[{"header":"Voice","multiSelect":false,"options":[{"description":"d1","label":"OpenAI TTS (Recommended)"},{"description":"d2","label":"Local neural"}],"question":"Which voice engine?"}]}"#
     func u(_ es: [TranscriptEntry], _ want: String?) {
         let got = SpeechText.utterance(es)

@@ -15,6 +15,11 @@ enum Agents {
 
     static let claudeHookArgs = #"--settings "$PANE_CLAUDE_SETTINGS""#
     static let codexBypass = "--dangerously-bypass-approvals-and-sandbox"
+    /// Launchers (gpt1…) pass the bypass flag themselves and Codex rejects it twice; a bare codex gets it only if it ran with it.
+    static func codexBareCommand(codexHome: String?, argv: [String]) -> String {
+        let base = codexHome.map { "CODEX_HOME=\(Runtime.shellEscape($0)) codex" } ?? "codex"
+        return argv.contains(codexBypass) || argv.contains("--yolo") ? base + " " + codexBypass : base
+    }
     static let codexHookArgs = #"-c "notify=[\"$PANE_BIN\",\"hook\",\"done\"]""#
 
     // MARK: launcher discovery
@@ -262,8 +267,7 @@ enum Agents {
                 result[pane] = Session(cmd: session.map { cmd + " --resume \($0)" }, claude: true, home: dir, id: session, pid: pid)
             } else if words.contains("codex") {
                 let dir = env["CODEX_HOME"].map { ($0 as NSString).standardizingPath } ?? home + "/.codex"
-                // Launchers (gpt1…) pass the bypass flag themselves and Codex rejects it twice; a bare codex gets it here.
-                var cmd = map["codex:" + dir] ?? (env["CODEX_HOME"] == nil ? "codex" : "CODEX_HOME=\(Runtime.shellEscape(dir)) codex") + " " + codexBypass
+                var cmd = map["codex:" + dir] ?? codexBareCommand(codexHome: env["CODEX_HOME"] == nil ? nil : dir, argv: argv)
                 if argv.contains(where: { $0.hasPrefix("notify=") && $0.contains("hook") }) { cmd += " " + codexHookArgs }
                 // A thread resumed by id names itself in argv. Otherwise a running Codex does not expose its thread,
                 // so it gets one from the state db below; `resume --last` would send every pane in a folder to the
@@ -416,6 +420,9 @@ enum Agents {
 
 #if DEBUG
 func agentsSelfCheck() {
+    assert(Agents.codexBareCommand(codexHome: nil, argv: ["codex"]) == "codex")
+    assert(Agents.codexBareCommand(codexHome: nil, argv: ["codex", "--yolo"]) == "codex " + Agents.codexBypass)
+    assert(Agents.codexBareCommand(codexHome: "/h", argv: ["codex", Agents.codexBypass]).hasSuffix("codex " + Agents.codexBypass))
     let home = "/Users/u"
     let out = """
     cc1\t~/.claude-shared/cc-sync.sh "$HOME/.claude-me" ; CLAUDE_CONFIG_DIR="$HOME/.claude-me" CODEX_HOME="$HOME/.codex-1" claude --chrome "$@"

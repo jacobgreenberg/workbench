@@ -94,7 +94,7 @@ struct Backup: Codable, Sendable {
                 b.layout.projects[p].tabs[t].title = ""
                 // Resume ids change every agent turn and name sessions on this Mac: syncing them is a commit per turn.
                 b.layout.projects[p].tabs[t].root = b.layout.projects[p].tabs[t].root.mapLeaves { s in
-                    if case let .terminal(cwd, _) = s.kind { s.kind = .terminal(cwd: cwd, launch: nil) }
+                    if case let .terminal(cwd, launch?) = s.kind, isAgentResume(launch.command) { s.kind = .terminal(cwd: cwd, launch: nil) }
                 }
             }
         }
@@ -204,11 +204,21 @@ struct Backup: Codable, Sendable {
         let remote = remote.trimmingCharacters(in: .whitespacesAndNewlines)
         if remote.isEmpty { completion(BackupError(message: "Enter a git remote URL.")); return }
         queue.async {
-            try? FileManager.default.removeItem(at: BackupSync.clone)
-            let r = BackupSync.git(Store.directory.path, ["clone", "-q", "--", remote, BackupSync.clone.path], timeout: 300)
-            let err = r.status != 0 ? BackupError(message: "Couldn't clone \(remote): \(r.message)") : nil
+            let err = BackupSync.replaceClone(remote: remote, at: BackupSync.clone)
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(err) } }
         }
+    }
+
+    /// Clones into a sibling and swaps it in only on success, so a bad URL keeps the existing clone and its unpushed commits.
+    nonisolated static func replaceClone(remote: String, at clone: URL) -> BackupError? {
+        let fm = FileManager.default, tmp = clone.deletingLastPathComponent().appendingPathComponent(clone.lastPathComponent + ".new")
+        try? fm.removeItem(at: tmp)
+        let r = git(clone.deletingLastPathComponent().path, ["clone", "-q", "--", remote, tmp.path], timeout: 300)
+        guard r.status == 0 else { try? fm.removeItem(at: tmp); return BackupError(message: "Couldn't clone \(remote): \(r.message)") }
+        do { try? fm.removeItem(at: clone); try fm.moveItem(at: tmp, to: clone) } catch {
+            return BackupError(message: "Couldn't replace the clone: \(error.localizedDescription)")
+        }
+        return nil
     }
 
     func scheduleSync(_ store: Store) {
@@ -437,6 +447,10 @@ struct Backup: Codable, Sendable {
     var bl = b
     bl.layout.projects[0].tabs[0].root = .leaf(PaneSpec(id: leafA.id, kind: .terminal(cwd: "/x", launch: Launch(command: "claude --resume 1"))))
     assert(bl.forSync.layout.projects[0].tabs[0].root == .leaf(PaneSpec(id: leafA.id, kind: .terminal(cwd: "/x", launch: nil))))
+    for (cmd, gone) in [("make watch", false), ("claude --resume abc", true), ("codex resume abc", true), ("cc2 --resume abc", true)] {
+        bl.layout.projects[0].tabs[0].root = .leaf(PaneSpec(id: leafA.id, kind: .terminal(cwd: "/x", launch: Launch(command: cmd))))
+        assert(bl.forSync.layout.projects[0].tabs[0].root == .leaf(PaneSpec(id: leafA.id, kind: .terminal(cwd: "/x", launch: gone ? nil : Launch(command: cmd)))), cmd)
+    }
     var bf = b
     bf.layout.projects[0].tabs[0].focused = leafA.id
     assert((try! bf.forSync.encoded()) == (try! { var x = bf; x.layout.projects[0].tabs[0].focused = leafB.id; x.layout.activeProject = 0; return x }().forSync.encoded()))
@@ -491,5 +505,12 @@ struct Backup: Codable, Sendable {
     assert(BackupSync.run(Data("2".utf8), in: mine, gen: 0, lock: lock)?.hasPrefix("Synced") == true)
     assert(sh(mine, ["rev-parse", "@{u}"]) != known && sh(remote, ["rev-list", "--count", "HEAD"]) == "3")   // changed: fetch, rebase, push
     assert(BackupSync.run(first, in: mine, gen: 1, lock: lock) == nil)   // stopped meanwhile
+
+    // A failed reconnect keeps the old clone (and its commits); a good one replaces it.
+    let head = sh(mine, ["rev-parse", "HEAD"])
+    assert(BackupSync.replaceClone(remote: tdir.appendingPathComponent("nope.git").path, at: mine) != nil)
+    assert(sh(mine, ["rev-parse", "HEAD"]) == head && !FileManager.default.fileExists(atPath: mine.path + ".new"))
+    assert(BackupSync.replaceClone(remote: remote.path, at: mine) == nil)
+    assert(sh(mine, ["rev-list", "--count", "HEAD"]) == "3" && !FileManager.default.fileExists(atPath: mine.path + ".new"))
 }
 #endif

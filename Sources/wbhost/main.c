@@ -6,7 +6,8 @@
 //   envp = the shell's environment; fd 3 = the first client (one end of the app's socketpair); later clients connect
 //   to <socket-path> (newest wins). Spawned with setsid and no other inherited fds.
 // host -> app: 12-byte header (replay length UInt64 LE, pty cols and rows UInt16 LE), the replay, then raw output.
-//   EOF = the session is over.
+//   EOF = the session is over. The host never blocks on its client: output a lagging client can't take waits in a
+//   buffer and pauses the pty read (the shell blocks on its tty, as with a slow terminal); at shell exit it is flushed.
 // app -> host frames: type byte, payload length UInt32 LE, payload:
 //   'i' input for the shell (<= 1 MiB; the app sends <= 64 KiB), 'w' 8 bytes cols/rows/xpixel/ypixel UInt16 LE, 'k'
 //   (empty) end the session. Anything else drops that client; the session keeps running.
@@ -21,6 +22,7 @@
 #include <termios.h>
 #include <util.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -32,7 +34,7 @@
 
 #define RING_CAP (1u << 20)   // ponytail: bounds how much a reattach can restore; raise if scrollback loss matters
 #define MAX_FRAME (1u << 20)
-#define MAX_PENDING (64u << 20)   // sanity bound on queued input (a paste); past it the client is dropped. No backpressure: the host must always read 'k'/EOF
+#define MAX_PENDING (64u << 20)   // sanity bound on queued input (a paste); past it the client is dropped. No backpressure on input: the host must always read 'k'/EOF
 #define SOCK_BUF (256 << 10)     // the sender's buffer bounds what a lagging reader drains per read (default 8 KB)
 #define OSC_MAX 512
 #define OBUF_MAX 4096
@@ -220,9 +222,10 @@ static void ring_append(struct ring *r, const unsigned char *d, size_t n) {
 static unsigned char *build_replay(const struct ring *r, size_t *outlen) {
     unsigned char *out = malloc(r->len + PRE_MAX);
     if (!out) return NULL;
-    size_t o = vt_preamble(&r->base, out), i = 0;
+    size_t o = 0, i = 0;
     struct vt t = r->base;
     while (i < r->len && (t.state != GROUND || t.utf8_left > 0)) vt_feed(&t, r->buf[(r->start + i++) % r->cap]);
+    o = vt_preamble(&t, out);   // after the skip: the skipped prefix may complete a mode change
     unsigned char ob[OBUF_MAX];
     size_t ol = 0;
     int buffering = 0, passthru = 0, held = 0;
@@ -261,27 +264,18 @@ static unsigned char *build_replay(const struct ring *r, size_t *outlen) {
 // ---- Host ----
 
 static struct ring ring;
-static int kq = -1, master = -1, listener = -1, client = -1, master_live = 1, wr_armed, need_winch;
+static int kq = -1, master = -1, listener = -1, client = -1, master_live = 1, wr_armed, need_winch, cwr_armed, master_paused;
+static const char *self_path;
 static pid_t child;
 static const char *sock_path;
 static ino_t listen_ino;
-static unsigned char *fbuf, *pend;
-static size_t flen, fcap, plen, poff, pcap;
+static unsigned char *fbuf, *pend, *cbuf;   // cbuf: output the client has not taken yet
+static size_t flen, fcap, plen, poff, pcap, clen, coff, ccap;
 
 static int ev(uintptr_t id, int16_t filter, uint16_t flags, uint32_t fflags) {
     struct kevent k;
     EV_SET(&k, id, filter, flags, fflags, 0, NULL);
     return kevent(kq, &k, 1, NULL, 0, NULL);
-}
-
-static int write_all(int fd, const void *p, size_t n) {
-    const char *c = p;
-    while (n) {
-        ssize_t w = write(fd, c, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        c += w; n -= (size_t)w;
-    }
-    return 0;
 }
 
 static int grow(unsigned char **b, size_t *cap, size_t need) {
@@ -305,10 +299,41 @@ static void sock_buf(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
 }
 
+static void pty_pause(int pause) {   // backpressure: a client that lags makes the shell block on its tty, like a slow terminal
+    if (!master_live || pause == master_paused) return;
+    ev((uintptr_t)master, EVFILT_READ, pause ? EV_DISABLE : EV_ENABLE, 0);
+    master_paused = pause;
+}
+
 static void drop_client(void) {
     if (client >= 0) close(client);   // closing removes its kqueue filter
-    client = -1; flen = 0;
+    client = -1; flen = 0; clen = coff = 0; cwr_armed = 0;
     shrink(&fbuf, &fcap, 128u << 10);
+    shrink(&cbuf, &ccap, 128u << 10);
+    pty_pause(0);
+}
+
+static void client_flush(void) {
+    while (client >= 0 && coff < clen) {
+        ssize_t w = write(client, cbuf + coff, clen - coff);
+        if (w > 0) { coff += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && errno == EAGAIN) break;
+        drop_client();
+    }
+    if (client < 0) return;
+    int want = coff < clen;
+    if (!want) { clen = coff = 0; shrink(&cbuf, &ccap, 128u << 10); }
+    if (want != cwr_armed) { ev((uintptr_t)client, EVFILT_WRITE, want ? EV_ADD : EV_DELETE, 0); cwr_armed = want; }
+    pty_pause(want);
+}
+
+// Never blocks: what the socket does not take waits in cbuf until it is writable.
+static void out_client(const void *d, size_t n) {
+    if (client < 0 || !n) return;
+    if (grow(&cbuf, &ccap, clen + n) < 0) { drop_client(); return; }
+    memcpy(cbuf + clen, d, n); clen += n;
+    client_flush();
 }
 
 static void cleanup(void) {
@@ -318,14 +343,14 @@ static void cleanup(void) {
 
 static void forward(const unsigned char *d, size_t n) {
     ring_append(&ring, d, n);
-    if (client >= 0 && write_all(client, d, n) < 0) drop_client();
+    out_client(d, n);
 }
 
 static void pump(void) {
     unsigned char buf[65536];
     for (;;) {
         ssize_t n = read(master, buf, sizeof buf);
-        if (n > 0) { forward(buf, (size_t)n); continue; }
+        if (n > 0) { forward(buf, (size_t)n); if (master_paused) return; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return;
         master_live = 0;   // hung up: wait for the child to exit
@@ -431,6 +456,7 @@ static void accept_client(void) {
     int fd = accept(listener, NULL, NULL);
     if (fd < 0) return;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFL, O_NONBLOCK);
     sock_buf(fd);
     drop_client();   // newest app instance wins
     client = fd;
@@ -442,13 +468,24 @@ static void accept_client(void) {
     if (master_live) ioctl(master, TIOCGWINSZ, &ws);
     unsigned char hdr[12];
     header(hdr, n, ws.ws_col, ws.ws_row);
-    if (write_all(fd, hdr, 12) < 0 || (n && write_all(fd, rp, n) < 0)) drop_client();
+    out_client(hdr, 12);
+    out_client(rp, n);
     free(rp);
     need_winch = 1;
 }
 
+// The shell's last words (an error before exit) must reach the client: block for what is queued, 2 s per write at most.
+static void drain_client(void) {
+    if (client < 0) return;
+    struct timeval tv = {2, 0};
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    fcntl(client, F_SETFL, 0);
+    client_flush();
+}
+
 static void child_exited(void) {
     waitpid(child, NULL, 0);
+    drain_client();
     if (master_live) pump();
     cleanup();
     exit(0);
@@ -517,6 +554,12 @@ static void selftest(void) {
     n = vt_preamble(&r.base, pre);
     CHECK(find(pre, n, "\x1b]0;T\x1b\\") && find(pre, n, "\x1b]9;4;1;50\x1b\\"), "title/progress in preamble");
     free(r.buf);
+    ring_init(&r, 8);   // the retained bytes start inside a sequence that completes alt screen
+    feed(&r, "abc\x1b[?10"); feed(&r, "49hXY");
+    rp = build_replay(&r, &n);
+    const char *alt = rp ? memmem(rp, n, "\x1b[?1049h", 8) : NULL;
+    CHECK(rp && alt && n >= 2 && !memcmp(rp + n - 2, "XY", 2) && alt < (const char *)rp + n - 2, "replay preamble sees a mode finished by the skipped prefix");
+    free(rp); free(r.buf);
     // reaped: returns as soon as the child exits (no fixed polling floor), and gives up at the deadline
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -564,11 +607,76 @@ static void selftest(void) {
     CHECK(plen - poff > 0, "backlog stayed queued");
     CHECK(maxcap <= 4 * MAX_FRAME, "input queue does not grow past the unsent size");
     close(sp[0]); close(sp[1]); master = -1;
+    // a client that never reads must not stall the host: a second one gets its header at once and the first is dropped
+    if (self_path) {
+        char path[104];
+        snprintf(path, sizeof path, "/private/tmp/w3s-%d", (int)getpid());
+        int cp[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, cp) == 0, "client socketpair");
+        pid_t hp = fork();
+        if (hp == 0) {
+            close(cp[0]); if (cp[1] != 3) { dup2(cp[1], 3); close(cp[1]); }
+            execl(self_path, self_path, path, "80", "24", "/", "/bin/sh", "-c", "yes", (char *)NULL);
+            _exit(127);
+        }
+        close(cp[1]);
+        usleep(300000);   // the shell floods; the stalled client's buffers fill
+        struct sockaddr_un sa = {.sun_family = AF_UNIX};
+        strcpy(sa.sun_path, path);
+        int c2 = socket(AF_UNIX, SOCK_STREAM, 0), ok = -1;
+        for (int i = 0; i < 50 && ok < 0; i++) { ok = connect(c2, (struct sockaddr *)&sa, sizeof sa); if (ok < 0) usleep(20000); }
+        CHECK(ok == 0, "connect to the host");
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        unsigned char h[12];
+        size_t g = 0;
+        struct pollfd pf = {.fd = c2, .events = POLLIN};
+        while (g < 12 && poll(&pf, 1, 200) > 0) { ssize_t k = read(c2, h + g, 12 - g); if (k <= 0) break; g += (size_t)k; }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        CHECK(g == 12 && (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 200, "second client's header arrives promptly past a stalled one");
+        struct pollfd p1 = {.fd = cp[0], .events = POLLIN};   // the old client drains what it was sent, then EOF
+        int eof = 0;
+        for (int i = 0; i < 100000 && !eof; i++) {
+            if (poll(&p1, 1, 500) <= 0) break;
+            ssize_t k = read(cp[0], rbuf, sizeof rbuf);
+            if (k <= 0) eof = 1;
+        }
+        CHECK(eof, "the stalled client was dropped");
+        write(c2, "k\0\0\0\0", 5);
+        int st;
+        CHECK(waitpid(hp, &st, 0) == hp, "host ends on 'k'");
+        close(c2); close(cp[0]); unlink(path);
+    }
+    // output pending when the shell exits still arrives, then EOF
+    // output still queued for a lagging client when the shell exits is delivered, then EOF
+    {
+        int cp[2], rp2[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, cp) == 0 && pipe(rp2) == 0, "drain socketpair");
+        kq = kqueue();
+        pid_t rd = fork();
+        if (rd == 0) {
+            close(cp[1]); close(rp2[0]); usleep(200000);   // reads only after the host side gave up on a quick drain
+            size_t tot = 0;
+            for (ssize_t k; (k = read(cp[0], rbuf, sizeof rbuf)) > 0;) tot += (size_t)k;
+            write(rp2[1], &tot, sizeof tot);
+            _exit(0);
+        }
+        close(cp[0]); close(rp2[1]);
+        client = cp[1]; fcntl(client, F_SETFL, O_NONBLOCK);
+        static unsigned char big[600000];
+        out_client(big, sizeof big);
+        CHECK(client >= 0 && clen > coff, "output is queued");
+        drain_client();
+        CHECK(client >= 0 && coff == clen, "queue drained");
+        drop_client();
+        size_t got = 0;
+        CHECK(read(rp2[0], &got, sizeof got) == sizeof got && got == sizeof big, "queued output arrives before EOF");
+        waitpid(rd, NULL, 0); close(rp2[0]); close(kq);
+    }
     puts("selftest ok");
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--selftest")) { selftest(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--selftest")) { self_path = argv[0]; selftest(); return 0; }
     if (argc < 6) { fprintf(stderr, "usage: wbhost <socket> <cols> <rows> <cwd> <argv0> [args...]\n"); return 2; }
     signal(SIGPIPE, SIG_IGN);
     char *e1, *e2;
@@ -581,7 +689,7 @@ int main(int argc, char **argv) {
     kq = kqueue();
     if (kq < 0 || fcntl(kq, F_SETFD, FD_CLOEXEC) < 0) { perror("kqueue"); cleanup(); return 1; }
     client = fcntl(3, F_SETFD, FD_CLOEXEC) < 0 ? -1 : 3;
-    if (client >= 0) sock_buf(client);
+    if (client >= 0) { sock_buf(client); fcntl(client, F_SETFL, O_NONBLOCK); }
 
     struct winsize ws = {.ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols};
     pid_t pid = forkpty(&master, NULL, NULL, &ws);
@@ -598,7 +706,7 @@ int main(int argc, char **argv) {
     if (client >= 0) {
         unsigned char hdr[12];
         header(hdr, 0, (unsigned)cols, (unsigned)rows);
-        if (write_all(client, hdr, 12) < 0) drop_client();
+        out_client(hdr, 12);
     }
     if (ev((uintptr_t)master, EVFILT_READ, EV_ADD, 0) < 0 ||
         (listener >= 0 && ev((uintptr_t)listener, EVFILT_READ, EV_ADD, 0) < 0) ||
@@ -613,6 +721,7 @@ int main(int argc, char **argv) {
             int id = (int)evs[i].ident;
             if (evs[i].filter == EVFILT_PROC) child_exited();
             else if (evs[i].filter == EVFILT_WRITE && id == master) flush_pending();
+            else if (evs[i].filter == EVFILT_WRITE && id == client) client_flush();
             else if (evs[i].filter != EVFILT_READ) continue;
             else if (id == master && master_live) pump();
             else if (id == listener) accept_client();

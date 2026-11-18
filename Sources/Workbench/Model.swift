@@ -169,6 +169,8 @@ func scratchProjectIndices(_ projects: [Project]) -> [Int] {
 /// leaves them; Quit ends them), and a scratch project left with no tabs is dropped.
 func keepLiveScratch(_ projects: inout [Project], alive: (PaneID) -> Bool) {
     for i in projects.indices where projects[i].scratch == true {
+        let selected = projects[i].tabs.indices.contains(projects[i].activeTab) ? projects[i].tabs[projects[i].activeTab].id : nil
+        defer { projects[i].activeTab = projects[i].tabs.firstIndex { $0.id == selected } ?? 0 }
         projects[i].tabs.removeAll { !$0.root.leaves.contains { if case .terminal = $0.kind { alive($0.id) } else { false } } }
     }
     projects.removeAll { $0.scratch == true && $0.tabs.isEmpty }
@@ -254,6 +256,8 @@ func readFile(_ url: URL, cap: Int) -> Data? {
     /// Set when layout.json existed but could not be read: the file it was moved to, and whether layout.last-good.json stood in
     /// for it. Launch leaves surviving sessions alone and tells the user.
     private(set) var layoutProblem: (bad: URL, recovered: Bool)?
+    /// layout.json itself decoded this launch: only then does it list every live host, so only then may the launch sweep end orphans.
+    private(set) var loadedFromDisk = false
     var onChange: (() -> Void)?   // after every change (Backup's git sync debounces on it)
     private var pending: DispatchWorkItem?
     private let queue = DispatchQueue(label: "pane.store")
@@ -263,6 +267,7 @@ func readFile(_ url: URL, cap: Int) -> Data? {
         let load = Store.loadLayout(in: Store.directory)
         let decoded = load.layout
         layoutProblem = load.quarantined.map { ($0, decoded != nil) }
+        loadedFromDisk = Store.fromDisk(load)
         var l = decoded ?? Layout.default
         // migration: the links used to be built in; existing setups keep them (clearing in Settings stores an empty list, not nil)
         if decoded != nil && l.jira == nil {
@@ -281,7 +286,10 @@ func readFile(_ url: URL, cap: Int) -> Data? {
             }
         }
         layout = l
+        if layoutProblem?.recovered == true { flush() }   // else a second launch finds no layout.json and sweeps every host
     }
+
+    nonisolated static func fromDisk(_ load: (layout: Layout?, quarantined: URL?)) -> Bool { load.layout != nil && load.quarantined == nil }
 
     /// layout.json decoded. A file that exists but does not decode (truncated by a crash, or a newer build's format) is moved to
     /// `layout.json.bad-<time>`, never over an earlier one, and layout.last-good.json (a copy of the last layout that loaded with
@@ -314,22 +322,24 @@ func readFile(_ url: URL, cap: Int) -> Data? {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
-    func flush() { save(wait: true) }
+    @discardableResult func flush() -> Bool { save(wait: true) }
 
     /// Snapshot on main, encode and write on the serial queue: debounced saves never block main; flush (quit)
     /// waits, which also drains any earlier queued write first.
-    private func save(wait: Bool) {
+    @discardableResult private func save(wait: Bool) -> Bool {
         pending?.cancel()
         pending = nil
         let snapshot = layout
         let url = Store.directory.appendingPathComponent("layout.json")
-        let write: @Sendable () -> Void = {
+        let write: @Sendable () -> Bool = {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? enc.encode(snapshot) else { return }
-            _ = try? data.write(to: url, options: .atomic)
+            guard let data = try? enc.encode(snapshot) else { return false }
+            return (try? data.write(to: url, options: .atomic)) != nil
         }
-        if wait { queue.sync(execute: write) } else { queue.async(execute: write) }
+        if wait { return queue.sync(execute: write) }
+        queue.async { _ = write() }
+        return true
     }
 }
 
@@ -419,6 +429,14 @@ func modelSelfCheck() {
     var atLoad = projs + [s1, s2]
     keepLiveScratch(&atLoad) { $0 == live.id }
     assert(atLoad.count == projs.count + 1 && atLoad.last!.tabs.map(\.title) == ["a"], "scratch at load: \(atLoad.map(\.name))")
+    // a dead tab before the selected one must not move the selection
+    let liveB = PaneSpec(id: PaneID(), kind: .terminal(cwd: "/", launch: nil)), liveC = PaneSpec(id: PaneID(), kind: .terminal(cwd: "/", launch: nil))
+    var s3 = scr
+    s3.tabs = [Tab(id: UUID(), title: "d", root: .leaf(dead), focused: nil), Tab(id: UUID(), title: "B", root: .leaf(liveB), focused: nil), Tab(id: UUID(), title: "C", root: .leaf(liveC), focused: nil)]
+    s3.activeTab = 1
+    var sel = [s3]
+    keepLiveScratch(&sel) { $0 == liveB.id || $0 == liveC.id }
+    assert(sel[0].tabs.map(\.title) == ["B", "C"] && sel[0].activeTab == 0, "scratch selection: \(sel[0].activeTab)")
     // p2 over p3, drag p3 to p2's right: they become side by side
     assert(tree.moving(p3.id, to: p2.id, .right) == .split(axis: .horizontal, ratio: 0.3, a: .leaf(p1),
                                                             b: .split(axis: .horizontal, ratio: 0.5, a: .leaf(p2), b: .leaf(p3))))
@@ -445,12 +463,14 @@ func modelSelfCheck() {
     try! FileManager.default.createDirectory(at: ldir, withIntermediateDirectories: true)
     let lj = ldir.appendingPathComponent("layout.json"), lgood = ldir.appendingPathComponent("layout.last-good.json")
     assert(Store.loadLayout(in: ldir).layout == nil && Store.loadLayout(in: ldir).quarantined == nil)   // first launch: nothing to report
+    assert(!Store.fromDisk(Store.loadLayout(in: ldir)))
     try! data.write(to: lj)
     var loaded = Store.loadLayout(in: ldir)
-    assert(loaded.layout == layout && loaded.quarantined == nil && (try! Data(contentsOf: lgood)) == data)
+    assert(loaded.layout == layout && loaded.quarantined == nil && (try! Data(contentsOf: lgood)) == data && Store.fromDisk(loaded))
     try! Data(#"{"projects":[{"id":"x","tabs":[{"root":{"leaf":{"_0":{"kind":{"future":{}}}}}}]}]}"#.utf8).write(to: lj)   // a newer build's format
     loaded = Store.loadLayout(in: ldir)
     assert(loaded.layout == layout && loaded.quarantined?.lastPathComponent.hasPrefix("layout.json.bad-") == true)
+    assert(!Store.fromDisk(loaded))   // recovered from last-good: Store writes it back, but the sweep stays off this launch
     assert(!FileManager.default.fileExists(atPath: lj.path) && (try! Data(contentsOf: loaded.quarantined!)).starts(with: Data(#"{"projects""#.utf8)))
     let first = loaded.quarantined!
     try! Data().write(to: lj)   // zero-length, as after a power loss

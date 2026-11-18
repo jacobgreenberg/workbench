@@ -6,7 +6,6 @@ struct TranscriptEntry: Sendable, Equatable {
     enum Kind: Sendable { case user, assistant, toolCall, toolOutput }
     let kind: Kind
     let text: String
-    let time: Date?
 }
 
 /// One occurrence of the query: entry index + UTF-16 range in its text.
@@ -20,17 +19,13 @@ enum TranscriptParser {
     private static let claudeTypes = [Data(#""type":"user""#.utf8), Data(#""type":"assistant""#.utf8)]
     private static let codexType = Data(#""type":"response_item""#.utf8)
     private static let injected = ["<environment_context>", "<user_instructions>", "# AGENTS.md"]
-    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
-    }()
 
     static func entries(_ line: Data, codex: Bool) -> [TranscriptEntry] {
         // Cheap byte test first: most lines (attachments, snapshots, reasoning, token counts) are not worth a JSON parse.
         guard codex ? line.range(of: codexType) != nil : claudeTypes.contains(where: { line.range(of: $0) != nil }),
               let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
-        let time = (o["timestamp"] as? String).flatMap { fractional.date(from: $0) }
         var out: [TranscriptEntry] = []
-        func add(_ kind: TranscriptEntry.Kind, _ text: String) { if !text.isEmpty { out.append(.init(kind: kind, text: text, time: time)) } }
+        func add(_ kind: TranscriptEntry.Kind, _ text: String) { if !text.isEmpty { out.append(.init(kind: kind, text: text)) } }
         if codex {
             guard o["type"] as? String == "response_item", let p = o["payload"] as? [String: Any] else { return [] }
             func call(_ args: Any?) -> String { [p["name"] as? String, args as? String].compactMap { $0 }.joined(separator: " ") }
@@ -79,15 +74,16 @@ enum TranscriptParser {
     }
 
     /// How many matches there are; a short query on a big session has millions, which `matches` would materialize.
-    static func count(in entries: [TranscriptEntry], _ query: String) -> Int {
+    static func count(in entries: [TranscriptEntry], _ query: String, stop: () -> Bool = { false }) -> Int {
         var n = 0
-        forEachMatch(in: entries, query) { _, _ in n += 1 }
+        forEachMatch(in: entries, query, stop: stop) { _, _ in n += 1 }
         return n
     }
 
-    private static func forEachMatch(in entries: [TranscriptEntry], _ query: String, _ body: (Int, NSRange) -> Void) {
+    private static func forEachMatch(in entries: [TranscriptEntry], _ query: String, stop: () -> Bool = { false }, _ body: (Int, NSRange) -> Void) {
         guard !query.isEmpty else { return }
         for (i, e) in entries.enumerated() {
+            if i % 1024 == 0 && stop() { return }
             let s = e.text as NSString
             var r = NSRange(location: 0, length: s.length)
             while r.length > 0 {
@@ -106,7 +102,7 @@ final class TranscriptIndex: @unchecked Sendable {
     let url: URL
     private let codex: Bool
     private(set) var entries: [TranscriptEntry] = []
-    private var offset: UInt64 = 0
+    private(set) var offset: UInt64 = 0   // bytes of the file parsed so far
 
     init(_ url: URL) { self.url = url; codex = url.lastPathComponent.hasPrefix("rollout-") }
 
@@ -150,11 +146,16 @@ enum TranscriptSearch {
     private static func supersede() -> Int { generation.withLock { $0 += 1; return $0 } }
 
     /// Find is done with the parsed transcript: drop it after `keepAfterClose`, unless Find is used again meanwhile.
-    static func release(after delay: TimeInterval = keepAfterClose) {
+    /// One parsed from `bigAt` bytes or more goes at once: an index costs about twice its transcript, and reopening
+    /// Find reparses it in the background while you type.
+    static func release(after delay: TimeInterval = keepAfterClose, bigAt: UInt64 = 8 << 20) {
         let mine = activity.withLock { $0 += 1; return $0 }
         cancel()   // Find is closed: a parse still running stops at its next chunk
-        queue.asyncAfter(deadline: .now() + delay) {
-            if activity.withLock({ $0 }) == mine { current = nil }
+        queue.async {
+            let wait = (current?.offset ?? 0) >= bigAt ? 0 : delay
+            queue.asyncAfter(deadline: .now() + wait) {
+                if activity.withLock({ $0 }) == mine { current = nil }
+            }
         }
     }
 
@@ -181,7 +182,7 @@ enum TranscriptSearch {
     private static func count(_ url: URL, _ query: String, _ mine: Int) -> Int {
         let index = index(for: url)
         if !query.isEmpty { index.update(stop: { generation.withLock { $0 } != mine }) }
-        return TranscriptParser.count(in: index.entries, query)
+        return TranscriptParser.count(in: index.entries, query, stop: { generation.withLock { $0 } != mine })
     }
 
     #if DEBUG
@@ -217,7 +218,6 @@ func transcriptSelfCheck() {
     ], codex: false)
     assert(claude.map(\.kind) == [.user, .toolOutput, .user, .assistant, .toolCall], "\(claude.map(\.kind))")
     assert(claude.map(\.text) == ["Hello wörld", "out A\nout B", "more", "Sure", #"Bash {"command":"ls /tmp"}"#])
-    assert(claude[0].time != nil && claude[1].time == nil)
 
     let codex = parse([
         #"{"timestamp":"2026-10-05T14:21:06.234Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}"#,
@@ -240,6 +240,8 @@ func transcriptSelfCheck() {
     assert(TranscriptParser.matches(in: claude, "ÖUT B").map(\.entry) == [1] && TranscriptParser.matches(in: claude, "").isEmpty)
     assert(TranscriptParser.count(in: claude, "O") == m.count && TranscriptParser.count(in: claude, "ÖUT B") == 1 && TranscriptParser.count(in: claude, "") == 0)
 
+    var polls = 0
+    assert(TranscriptParser.count(in: Array(repeating: claude[0], count: 5000), "o", stop: { polls += 1; return polls > 1 }) == 1024 * 2)
     // Incremental read: a half-written last line is left for the next update.
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jsonl")
     defer { try? FileManager.default.removeItem(at: url) }
@@ -296,6 +298,10 @@ private func transcriptCacheSelfCheck(_ url: URL) {
     TranscriptSearch.release(after: 0.05)
     Thread.sleep(forTimeInterval: 0.3)
     assert(TranscriptSearch.cachedURL() == nil)
+    assert(count("one") == 1 && TranscriptSearch.cachedURL() == url)
+    TranscriptSearch.release(after: 10, bigAt: 1)   // this file counts as big
+    Thread.sleep(forTimeInterval: 0.2)
+    assert(TranscriptSearch.cachedURL() == nil, "a big index is dropped when Find closes, not after the delay")
 }
 
 /// A big transcript parsed in one work item must not leave Foundation's per-chunk garbage (read buffers, JSON graphs)

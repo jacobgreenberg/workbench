@@ -242,19 +242,25 @@ final class SurfaceView: NSView, @preconcurrency NSTextInputClient {
         screenObserver = nil
         trackingAreas.forEach { removeTrackingArea($0) }
         guard let s = surface else { return }
-        if let session = box.session.withLock({ let x = $0; $0 = nil; return x }) {
-            session.stopReading()
-            if Session.keepOnClose { session.detach() } else { session.kill() }
-        }
-        // Out of app routing on main, before the free runs on another thread: otherwise a tick can deliver a title/pwd
-        // message to a surface being torn down. After this no surface API may be called (stopReading already returned).
-        ghostty_surface_request_process_termination(s)
         surface = nil
         nonisolated(unsafe) let ptr = s
         let view = self
-        DispatchQueue.global(qos: .utility).async {
-            ghostty_surface_free(ptr)
-            DispatchQueue.main.async { _ = view }   // last release (NSView dealloc) must happen on main
+        // Out of app routing on main, then free on another thread: otherwise a tick can deliver a title/pwd message to a
+        // surface being torn down. After the free no surface API may be called. Runs once the reader can no longer call
+        // into the surface; main never waits for it (it may be blocked pushing into the app mailbox that main drains).
+        let finish: @Sendable () -> Void = {
+            DispatchQueue.main.async {
+                ghostty_surface_request_process_termination(ptr)
+                DispatchQueue.global(qos: .utility).async {
+                    ghostty_surface_free(ptr)
+                    DispatchQueue.main.async { _ = view }   // last release (NSView dealloc) must happen on main
+                }
+            }
+        }
+        if let session = box.session.withLock({ let x = $0; $0 = nil; return x }) {
+            if Session.keepOnClose { session.detach(finish) } else { session.kill(finish) }
+        } else {
+            finish()
         }
     }
 

@@ -244,8 +244,8 @@ enum PaneEvent: Sendable {
         }
     }
 
-    private nonisolated static let writeClipboard: ghostty_runtime_write_clipboard_cb = { _, location, content, len, _ in
-        guard location == GHOSTTY_CLIPBOARD_STANDARD, let content else { return }
+    private nonisolated static let writeClipboard: ghostty_runtime_write_clipboard_cb = { _, location, content, len, confirm in
+        guard !confirm, location == GHOSTTY_CLIPBOARD_STANDARD, let content else { return }   // clipboard-write = ask: deny, there is no confirm UI
         var text: String?
         for i in 0..<len {
             let item = content[i]

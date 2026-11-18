@@ -40,7 +40,7 @@ private struct Palette: Sendable {
 
 /// Colors `text` (already in `out` at `offset`) by its tree-sitter highlights; later, more specific captures win.
 private func highlight(_ out: NSMutableAttributedString, at offset: Int, _ text: String, key: String, _ p: Palette) {
-    guard text.utf16.count <= 2 << 20, let spans = Syntax.highlights(text, key: key) else { return }   // ponytail: big files stay plain
+    guard text.utf16.count <= 256 << 10, let spans = Syntax.highlights(text, key: key) else { return }   // bigger files stay plain: highlighting costs ~170 bytes of memory per character (1 MB of Python: ~160 MB)
     var colors: [String: NSColor?] = [:]   // a file has thousands of spans but a few dozen distinct capture names
     for s in spans {
         let c: NSColor?
@@ -228,7 +228,6 @@ private final class FocusTextView: NSTextView {
     private var pending: DispatchWorkItem?
     var onOpenLink: ((URL) -> Void)?
     var onFocus: ((PaneID) -> Void)?
-    var onZoom: ((CGFloat) -> Void)?   // the user changed this pane's zoom
     var onReadAloud: ((String) -> Void)?   // right-click > Read Aloud Selection
     private(set) var zoom: CGFloat
     static let zoomRange: ClosedRange<CGFloat> = 0.5...3
@@ -238,6 +237,10 @@ private final class FocusTextView: NSTextView {
     private var dirty = false             // the file changed while a render was in flight; one more reload when it lands
     /// Shared by every pane: at most one render in flight, and a superseded pane (or one whose file was swapped under it) skips its read and parse.
     private static let renderQueue = DispatchQueue(label: "pane.file", qos: .userInitiated)
+
+    /// Tests set this to stand in for the window's occlusion state.
+    var visibleOverride: Bool?
+    private var isVisible: Bool { visibleOverride ?? (window?.occlusionState.contains(.visible) == true) }
 
     init(id: PaneID, path: String, theme: Theme, zoom: CGFloat = 1) {
         paneID = id
@@ -279,7 +282,6 @@ private final class FocusTextView: NSTextView {
         scrollScale *= z / zoom
         zoom = z
         zoomBar.set(z)
-        onZoom?(z)
         reload()
     }
 
@@ -339,11 +341,17 @@ private final class FocusTextView: NSTextView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil && stale && !closed { stale = false; reload() }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        if let window { NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: window) }
+        occlusionChanged()
+    }
+
+    @objc func occlusionChanged() {
+        if isVisible && stale && !closed { stale = false; reload() }
     }
 
     private func reload() {
-        guard window != nil else { stale = true; return }   // hidden panes leave the window: don't read or parse until shown
+        guard isVisible else { stale = true; return }   // hidden or occluded panes: don't read or parse until shown
         generation += 1
         renderInFlight = true; dirty = false   // this render reads the file afresh; older renders are superseded and never land
         latest.value.store(generation, ordering: .relaxed)
@@ -514,6 +522,7 @@ private final class FocusTextView: NSTextView {
     pane.apply(theme: Theme.all().first!)
     assert(pane.generation == 0)
     let win = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+    pane.visibleOverride = true
     win.contentView?.addSubview(pane)
     assert(pane.generation == 1)   // shown: exactly one render
     pane.setZoom(1.04)
@@ -553,6 +562,7 @@ private final class FocusTextView: NSTextView {
     defer { try? FileManager.default.removeItem(at: one); try? FileManager.default.removeItem(at: two) }
     let live = FilePaneView(id: UUID(), path: one.path, theme: theme, zoom: 1.5)
     let host = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 300, height: 300), styleMask: [.titled], backing: .buffered, defer: true)
+    live.visibleOverride = true
     host.contentView?.addSubview(live)
     spin(5) { live.shownText == "first file\n" }
     assert(live.shownText == "first file\n")
@@ -569,6 +579,16 @@ private final class FocusTextView: NSTextView {
     try? "old file changed\n".write(to: one, atomically: false, encoding: .utf8)
     spin(0.5)
     assert(live.generation == unwatched)   // the old file is no longer watched: a reload from its watcher would bump the generation
+    // hidden: a change marks stale instead of rendering; becoming visible renders once
+    live.visibleOverride = false
+    let hiddenGen = live.generation
+    try? "while hidden\n".write(to: two, atomically: false, encoding: .utf8)
+    spin(0.5)
+    assert(live.generation == hiddenGen && live.shownText == "edited\n")
+    live.visibleOverride = true
+    live.occlusionChanged()
+    spin(5) { live.shownText == "while hidden\n" }
+    assert(live.shownText == "while hidden\n")
     // throttle: a file written more often than the debounce delay still refreshes while the writer is going
     let before = live.generation
     let handle = try! FileHandle(forWritingTo: two)
@@ -586,7 +606,7 @@ private final class FocusTextView: NSTextView {
     // starvation: a file that grows into renders slower than the throttle, written continuously, must still show renders while
     // it is written (a change that superseded the running render would leave the old text on screen until the writer stopped)
     let slow = dir.appendingPathComponent("\(UUID().uuidString).swift")
-    let body = String((0..<20_000).map { "let value\($0) = \($0) + 42 // comment\n" }.joined())
+    let body = String((0..<6_000).map { "let value\($0) = \($0) + 42 // comment\n" }.joined())   // under the highlight cutoff: plain text renders too fast
     let t1 = Date()
     _ = Renderer(text: body, path: slow.path, palette: Palette(theme), zoom: 1).render()
     let renderTime = Date().timeIntervalSince(t1)
@@ -594,6 +614,7 @@ private final class FocusTextView: NSTextView {
     try? "let small = 1\n".write(to: slow, atomically: true, encoding: .utf8)   // renders fast: the throttle stays at 100 ms
     defer { try? FileManager.default.removeItem(at: slow) }
     let busy = FilePaneView(id: UUID(), path: slow.path, theme: theme)
+    busy.visibleOverride = true
     host.contentView?.addSubview(busy)
     spin(10) { busy.shownText == "let small = 1\n" }
     assert(busy.shownText == "let small = 1\n")
@@ -621,6 +642,7 @@ private final class FocusTextView: NSTextView {
     defer { try? FileManager.default.removeItem(at: longA); try? FileManager.default.removeItem(at: longB) }
     let scrolled = FilePaneView(id: UUID(), path: longA.path, theme: theme)
     scrolled.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+    scrolled.visibleOverride = true
     host.contentView?.addSubview(scrolled)
     spin(5) { scrolled.shownText.hasPrefix("a line 0\n") }
     scrolled.layoutSubtreeIfNeeded()

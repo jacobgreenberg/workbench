@@ -43,7 +43,7 @@ import Foundation
         try? FileManager.default.createDirectory(at: Self.logs, withIntermediateDirectories: true)
         let log = Self.logs.appendingPathComponent(id.uuidString + ".log")
         let attached = Session.attach(id)
-        if attached == nil { FileManager.default.createFile(atPath: log.path, contents: nil) }
+        FileManager.default.createFile(atPath: log.path, contents: nil)   // a reattach replays the recent output anyway
         var env = ProcessInfo.processInfo.environment
         env["PWD"] = want.cwd
         env["TERM"] = "dumb"
@@ -60,6 +60,7 @@ import Foundation
 
     private func ended(_ id: UUID, _ session: Session) {
         guard let r = running[id], r.session === session else { return }   // stopped on purpose
+        session.detach()   // EOF: only the fd is left to close
         running[id] = nil
         if Date().timeIntervalSince(r.started) < 10 {
             gaveUp[id] = r.want

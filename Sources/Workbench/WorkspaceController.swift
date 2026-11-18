@@ -23,12 +23,15 @@ func recordAgents(_ running: [PaneID: String?], in layout: inout Layout, seen: i
     }
 }
 
+/// A saved command that resumes an agent session (Agents builds them: "<launcher> --resume <id>", "<launcher> resume <id>").
+func isAgentResume(_ command: String) -> Bool { command.contains(" --resume ") || command.contains(" resume ") }
+
 /// The line that brings back a pane's saved command after it died by a signal no user sends to stop it: KILL (an
 /// endpoint-security kill, a broad pkill) or a crash (ABRT, BUS, SEGV). nil for a normal exit, ^C (INT), TERM or HUP.
 /// An agent resume also gets a note as its prompt: its background work died with it.
 func killedCommandRerun(command: String, exitCode: Int) -> String? {
     guard [134, 137, 138, 139].contains(exitCode) else { return nil }
-    guard command.contains(" --resume ") || command.contains(" resume ") else { return command + "\n" }
+    guard isAgentResume(command) else { return command + "\n" }
     let note = "Interruption notice: your process was killed abruptly (exit \(exitCode)) and Workbench resumed you. "
         + "Any shells, subagents and Monitors you had running died with you: re-check their state (logs, queue entries, "
         + "worktrees, half-written files) before trusting them, re-launch what is needed, then continue where you left off."
@@ -318,6 +321,7 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         let v: NSView
         switch spec.kind {
         case let .terminal(cwd, launch):
+            if !FileManager.default.fileExists(atPath: Session.path(spec.id)) { store.flush() }   // layout.json lists a host before it exists: a crash must not orphan it
             let s = SurfaceView(app: runtime.app, id: spec.id, cwd: cwd,
                                 initialInput: launch.map { $0.command + "\n" },
                                 env: env(for: spec.id), scrollbackLimit: launch?.scrollbackLimit,
@@ -333,8 +337,7 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             }
             v = s
         case let .file(path):
-            let m = FilePaneView(id: spec.id, path: path, theme: theme, zoom: fileZoom[spec.id] ?? 1)
-            m.onZoom = { [unowned self, id = spec.id] z in fileZoom[id] = z }
+            let m = FilePaneView(id: spec.id, path: path, theme: theme)
             m.onReadAloud = { [unowned self, id = spec.id] text in speakSelection(text, pane: id) }
             m.onOpenLink = { [unowned self] url in open(url) }
             m.onFocus = { [unowned self] id in paneFocused(id) }
@@ -845,6 +848,7 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             else if !active, status[id] == .busy { setStatus(id, .done) }
         case let .commandFinished(code, ns):
             progressing.remove(id)
+            if replaying.contains(id) { break }   // replayed history, handled when it happened: acting again reruns a killed command or drops the saved launch of one still running
             if rerunKilled(id, exitCode: code) { break }   // its saved launch stays: the command is back in a moment
             if ns > 5_000_000_000 {
                 setStatus(id, .done, body: "Command finished")
@@ -855,8 +859,8 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             scheduleCapture()   // a command ended: maybe an agent exited (its count leaves the sidebar)
         case let .openURL(url):
             openURL(url, from: id)
-        case .closeRequested:
-            closePane(id, confirm: false, focus: keyboardInPanes || findPane == id)   // find bar of this pane: destroy() closes it
+        case let .closeRequested(alive):
+            closePane(id, confirm: alive, focus: keyboardInPanes || findPane == id)   // find bar of this pane: destroy() closes it
         case .sessionLost:
             restartLost(id)
         case .startSearch, .endSearch, .searchTotal, .searchSelected:
@@ -1204,8 +1208,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         ids.contains { surfaceView(for: $0)?.needsConfirmQuit ?? false }
     }
 
-    private var fileZoom: [PaneID: CGFloat] = [:]   // a file pane's zoom, kept while it is retargeted to other files
-
     private func destroy(_ id: PaneID) {
         if let s = views[id] as? SurfaceView { s.close() }
         if let m = views[id] as? FilePaneView { m.close() }
@@ -1224,7 +1226,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
     // processing shell exits and socket commands, so indices captured before it may be stale.
     func closePane(_ id: PaneID, confirm ask: Bool = true, focus: Bool = true) {
         if ask, needsConfirm([id]), !confirm("Close this pane?") { return }
-        fileZoom[id] = nil
         guard let (p, t) = locate(id) else { destroy(id); return }
         destroy(id)
         if let root = store.layout.projects[p].tabs[t].root.removing(id) {
@@ -1581,7 +1582,7 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
     /// `keeping`: panes a restore brings back; their sessions detach and reconnect after the relaunch, the rest end.
     func terminateAll(keeping kept: Set<PaneID> = []) {
         captureAgents()
-        store.flush()
+        if !store.flush() { Session.keepOnClose = true }   // layout not saved: detach the sessions (as Restart does) rather than end them
         for id in Array(views.keys) where !kept.contains(id) { destroy(id) }
         if !kept.isEmpty { Session.keepOnClose = true }
         for id in Array(views.keys) { destroy(id) }

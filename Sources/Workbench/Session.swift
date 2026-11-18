@@ -4,8 +4,8 @@ import Synchronization
 
 /// The app's end of one pane's session. The shell is owned by a `wbhost` process (protocol in Sources/wbhost/main.c),
 /// so it outlives the app: after a crash or Restart the app reattaches and the host replays its recent output.
-/// fd ownership: only the reader (`start`'s source) reads it; it is closed solely on `writeQ` by kill()/detach(),
-/// which first stop the reader, so nothing uses it after close and it closes once.
+/// fd ownership: only the reader (`start`'s source) reads it; it is closed solely on `writeQ`, once kill()/detach() was
+/// asked and the reader's cancel handler ran, so nothing uses it after close and it closes once.
 @_silgen_name("responsibility_spawnattrs_setdisclaim")
 private func responsibility_spawnattrs_setdisclaim(_ attrs: UnsafeMutablePointer<posix_spawnattr_t?>, _ disclaim: Int32) -> Int32
 
@@ -24,6 +24,10 @@ final class Session: @unchecked Sendable {
     private let replaying = Atomic<Bool>(false)
     private let endedOnce = Atomic<Bool>(false)
     private var closed = false          // writeQ only
+    private var readerStopped = true    // writeQ only (start() clears it); true once the read source's cancel handler ran
+    private var wantEnd = false         // writeQ only: kill()/detach() was called
+    private var wantKill = false        // writeQ only
+    private var dones: [@Sendable () -> Void] = []   // writeQ only
     private var lastSize: [UInt16] = [] // writeQ only
     private var header: [UInt8] = []    // reader only; prefilled by attach
     /// The pty's grid when attached (from the host's header): the replay was drawn for it. nil for a new session.
@@ -160,6 +164,10 @@ final class Session: @unchecked Sendable {
                 if off < n { output(UnsafeRawBufferPointer(rebasing: all[off..<n])) }
             }
         }
+        src.setCancelHandler { [self] in   // runs after any in-flight event handler returned: no output callback follows
+            writeQ.async { [self] in readerStopped = true; finishIfReady() }
+        }
+        readerStopped = false
         source = src
         src.resume()
     }
@@ -214,31 +222,34 @@ final class Session: @unchecked Sendable {
         }
     }
 
-    /// Stops the reader; when this returns no output callback is running or will run. Safe to repeat.
-    func stopReading() {
-        source?.cancel()
-        queue.sync {}
+    /// writeQ only. Ends the session once the reader has stopped and kill()/detach() was asked: the fd is closed only here.
+    private func finishIfReady() {
+        guard readerStopped, wantEnd else { return }
+        let ds = dones
+        dones = []
+        if !closed {
+            closed = true
+            if wantKill { Session.end(fd) } else { close(fd) }
+        }
+        ds.forEach { $0() }
     }
 
-    private func closeFD() {
+    /// Nothing waits for the reader (it may be blocked in the output callback on main): the end happens on writeQ after
+    /// the reader's cancel handler ran, then `done` runs there.
+    private func finish(kill: Bool, _ done: (@Sendable () -> Void)?) {
+        if kill { Session.ending.enter() }
+        source?.cancel()
         writeQ.async { [self] in
-            guard !closed else { return }
-            closed = true
-            close(fd)
+            wantEnd = true
+            wantKill = wantKill || kill
+            if kill { dones.append { Session.ending.leave() } }
+            if let done { dones.append(done) }
+            finishIfReady()
         }
     }
 
     /// Ends the session (host kills the shell and exits), then closes.
-    func kill() {
-        stopReading()
-        Session.ending.enter()
-        writeQ.async { [self] in
-            defer { Session.ending.leave() }
-            guard !closed else { return }
-            closed = true
-            Session.end(fd)
-        }
-    }
+    func kill(_ done: (@Sendable () -> Void)? = nil) { finish(kill: true, done) }
 
     private static let ending = DispatchGroup()
 
@@ -246,9 +257,8 @@ final class Session: @unchecked Sendable {
     /// 'k' still queued and leave that shell running.
     static func waitForEnds(timeout: TimeInterval) { _ = ending.wait(timeout: .now() + timeout) }
 
-    /// Sends 'k', then reads until the host exits (EOF) and closes. A host busy writing output (or answering a connect
-    /// with its replay) reads the frame only once those writes go through, and drops a client it can no longer write
-    /// to, so closing right after sending could lose the 'k' and leave the shell running.
+    /// Sends 'k', then reads until the host exits (EOF) and closes. A host whose write to a closed client fails drops
+    /// that client, unread 'k' included, so closing right after sending could lose the 'k' and leave the shell running.
     private static func end(_ fd: Int32) {
         let frame: [UInt8] = [UInt8(ascii: "k"), 0, 0, 0, 0]
         _ = frame.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, 5) }
@@ -260,10 +270,11 @@ final class Session: @unchecked Sendable {
     }
 
     /// Leaves the session running for the next attach.
-    func detach() {
-        stopReading()
-        closeFD()
-    }
+    func detach(_ done: (@Sendable () -> Void)? = nil) { finish(kill: false, done) }
+
+#if DEBUG
+    var fdForTest: Int32 { fd }
+#endif
 
     /// At EOF: a host removes its socket on every way it ends a session, so one left behind means it was killed (a
     /// broad pkill; force-quitting an app launched from the pane takes the pane's coalition with it). attach() clears it.
@@ -328,6 +339,7 @@ func sessionSelfCheck() {
     assert(exact.withUnsafeBytes { Session.inputFrames($0).count } == 1, "exactly one frame's worth stays whole")
     assert([UInt8]().withUnsafeBytes { Session.inputFrames($0).isEmpty }, "empty input sends nothing")
     assert(Session.frame(UInt8(ascii: "k"), []) == [UInt8(ascii: "k"), 0, 0, 0, 0], "kill frame")
+    sessionEndSelfCheck()
     // the host's own self-test (input queue compaction etc.), built next to the app in a debug build
     if let exe = Bundle.main.executableURL {
         let p = Process()
@@ -335,5 +347,36 @@ func sessionSelfCheck() {
         p.arguments = ["--selftest"]
         if (try? p.run()) != nil { p.waitUntilExit(); assert(p.terminationStatus == 0, "wbhost --selftest") }
     }
+}
+
+private func sessionEndSelfCheck() {
+    func spawn(_ script: String) -> Session {
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "dumb"
+        return Session.spawn(PaneID(), cwd: "/", argv: ["/bin/sh", "-c", script], env: env, cols: 80, rows: 24)!
+    }
+    // kill() must not wait for a reader blocked in its output callback (main-thread close vs ghostty's app mailbox)
+    let s = spawn("echo hi; sleep 30")
+    let inCallback = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), returned = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+    s.start(output: { _ in
+        inCallback.signal()
+        release.wait()
+    }, ended: {})
+    assert(inCallback.wait(timeout: .now() + 5) == .success, "session produced output")
+    DispatchQueue.global().async { s.kill { done.signal() }; returned.signal() }
+    assert(returned.wait(timeout: .now() + 1) == .success, "kill() returns while the reader is blocked in the output callback")
+    assert(done.wait(timeout: .now() + 0.2) == .timedOut, "done waits for the reader to stop")
+    release.signal()
+    assert(done.wait(timeout: .now() + 10) == .success, "done fires once the reader returned and the host ended")
+    // a session that hit EOF by itself: detach() still closes the fd
+    let e = spawn("echo bye")
+    let ended = DispatchSemaphore(value: 0), closedFD = DispatchSemaphore(value: 0)
+    e.start(output: { _ in }, ended: { ended.signal() })
+    assert(ended.wait(timeout: .now() + 5) == .success, "EOF seen")
+    let fd = e.fdForTest
+    e.detach { closedFD.signal() }
+    assert(closedFD.wait(timeout: .now() + 5) == .success, "detach after EOF completes")
+    assert(fcntl(fd, F_GETFD) == -1, "detach after EOF closed the fd")
+    print("sessionEndSelfCheck ok")
 }
 #endif
