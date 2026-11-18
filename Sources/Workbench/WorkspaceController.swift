@@ -557,10 +557,11 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         // The toolbar slot's leading edge, not the bar's: a bar wider than its stale slot is centered on it, left of it.
         guard let slot = tabBar.superview else { return }
         let start = slot.convert(NSPoint.zero, to: nil).x
+        tabBar.leadingInset = max(0, mainPane.convert(NSPoint.zero, to: nil).x + SplitTreeView.headerPillInset - start)
         let end = mainPane.convert(NSPoint(x: mainPane.bounds.maxX, y: 0), to: nil).x
         // shortcut: the dashboard button has no view to measure; 56 = its glass circle plus toolbar spacing. Measure it if that changes.
         let dashboard = tabBar.window?.toolbar?.items.first { $0.itemIdentifier == .dashboard }?.isHidden == false ? 56.0 : 0
-        // Too narrow for both groups side by side: the side tabs join the main bar (and its overflow menu) until there is room.
+        // Too narrow for both groups side by side: the side tabs move into the main bar's All Tabs menu until there is room.
         let room = max(0, end - start - dashboard - 24)
         if let p = activeProjectIndex {
             let tabs = store.layout.projects[p].tabs
@@ -613,7 +614,9 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             let project = projects[p]
             let items = tabItems(project)
             let main = tabGroup(parked: false), side = tabGroup(parked: true)
-            tabBar.update(items: main.map { items[$0] }, selected: main.firstIndex(of: project.activeTab) ?? -1, theme: theme)
+            let shown = main.filter { project.tabs[$0].parked != true }   // merged: the side tabs follow, in the All Tabs menu only
+            tabBar.update(items: shown.map { items[$0] }, extra: main.dropFirst(shown.count).map { items[$0] },
+                          selected: main.firstIndex(of: project.activeTab) ?? -1, theme: theme)
             parkedBar.update(items: side.map { items[$0] }, selected: side.firstIndex(of: project.activeTab) ?? -1, theme: theme)
             parkedItem?.isHidden = side.isEmpty
             fitTabBar()
@@ -654,11 +657,13 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         p.tabs.map { TabItem(title: title(of: $0), status: $0.root.leaves.map { status[$0.id] ?? .idle }.max() ?? .idle, id: $0.id) }
     }
 
-    /// The active project's tab indices in the main bar or the parked one, in order.
+    /// The active project's tab indices in the main bar or the parked one, in order. Merged (too narrow for the side
+    /// group): the main bar's group is its own tabs, then the side tabs, which it lists only in its All Tabs menu.
     private func tabGroup(parked: Bool) -> [Int] {
         guard let p = activeProjectIndex else { return [] }
         let tabs = store.layout.projects[p].tabs
-        return tabs.indices.filter { tabsMerged ? !parked : (tabs[$0].parked == true) == parked }
+        let main = tabs.indices.filter { tabs[$0].parked != true }, side = tabs.indices.filter { tabs[$0].parked == true }
+        return tabsMerged ? (parked ? [] : main + side) : parked ? side : main
     }
 
     private func tabMenu(_ event: NSEvent) -> Bool {
@@ -1868,11 +1873,14 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
     }
     @objc func nextTab(_ sender: Any?) { cycleTab(1) }
     @objc func previousTab(_ sender: Any?) { cycleTab(-1) }
+    /// Main-bar tabs only, in bar order; side (parked) tabs are skipped. From a side tab it starts at an end.
     private func cycleTab(_ d: Int) {
         guard let p = activeProjectIndex else { return }
-        let n = store.layout.projects[p].tabs.count
-        guard n > 0 else { return }
-        selectTab((store.layout.projects[p].activeTab + d + n) % n)
+        let tabs = store.layout.projects[p].tabs
+        let main = tabs.indices.filter { tabs[$0].parked != true }
+        guard !main.isEmpty else { return }
+        let cur = main.firstIndex(of: store.layout.projects[p].activeTab) ?? (d > 0 ? -1 : 0)
+        selectTab(main[(cur + d + main.count) % main.count])
     }
     @objc func selectProjectByTag(_ sender: NSMenuItem) { project(atRow: sender.tag - 1).map(selectProject) }
     @objc func nextProject(_ sender: Any?) { cycleProject(1) }
@@ -1887,6 +1895,8 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
+        panel.canCreateDirectories = true   // "New Folder" button: a new project starts as a new folder
+        panel.message = "Choose a project folder, or make a new one with New Folder."
         panel.prompt = "Add Project"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         addProject(at: url)

@@ -84,7 +84,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // so ghostty_app_free is skipped to avoid racing the background surface frees.
     func applicationWillTerminate(_ notification: Notification) {
         control?.stop()
-        if pendingRestore == nil { BackupSync.shared.startFlush(store) }   // a change still waiting for its debounce; git runs while the sessions end
+        // A change still waiting for its debounce; git runs while the sessions end. Not on Restart: waiting on git froze the
+        // window (beachball) for up to 5 s, and the relaunched app syncs on activation anyway (the layout is on disk).
+        if pendingRestore == nil, !relaunchAfterQuit { BackupSync.shared.startFlush(store) }
         workspace.terminateAll(keeping: Set(pendingRestore?.0.layout.projects.flatMap { $0.tabs.flatMap { $0.root.leaves.map(\.id) } } ?? []))
         Session.waitForEnds(timeout: 5)   // hosts give a shell up to 3 s to exit; under Restart nothing is ending
         if let (backup, rollback) = pendingRestore {
@@ -111,7 +113,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @objc private func restartWorkbench(_ sender: Any?) {
         Session.keepOnClose = true
         relaunchAfterQuit = true
-        NSApp.terminate(nil)
+        showRestarting()
+        DispatchQueue.main.async { NSApp.terminate(nil) }   // a run-loop turn later, so the cover is on screen first
+    }
+
+    /// Covers the window while this process ends and the new one starts; the spinner animates off main.
+    private func showRestarting() {
+        guard let content = workspace.window?.contentView else { return }
+        let theme = workspace.theme
+        let cover = NSView(frame: content.bounds)
+        cover.autoresizingMask = [.width, .height]
+        cover.wantsLayer = true
+        cover.layer?.backgroundColor = theme.color("background").cgColor
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .regular
+        spinner.usesThreadedAnimation = true
+        spinner.startAnimation(nil)
+        let label = NSTextField(labelWithString: "Restarting Workbench…")
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.textColor = theme.color("foreground")
+        let stack = NSStackView(views: [spinner, label])
+        stack.orientation = .vertical
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+                                     stack.centerYAnchor.constraint(equalTo: cover.centerYAnchor)])
+        content.addSubview(cover)
     }
 
     /// Reopens this app once this process has exited (the instance lock refuses a second copy while we live).

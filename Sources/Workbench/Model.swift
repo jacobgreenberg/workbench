@@ -122,7 +122,7 @@ struct Project: Codable, Identifiable, Equatable, Sendable {
     var name: String
     var tabs: [Tab]
     var activeTab: Int
-    var scratch: Bool? = nil   // temporary home-folder project: gone when its last tab closes, never restored
+    var scratch: Bool? = nil   // temporary home-folder project: gone when its last tab closes; at load only tabs whose shell still runs come back (Restart, crash)
     var hidden: Bool? = nil    // off the Active list, shown under Hidden; its terminals and agents keep running
     var workspace: UUID? = nil // the workspace it is listed in (nil only for scratch terminals; fixed up at load)
     var dashboard: String? = nil // http(s) page the toolbar's chart button shows in a web pane (project menu "Dashboard…")
@@ -163,6 +163,15 @@ func visibleProjectIndices(_ projects: [Project], hidden: Bool, workspace: UUID?
 /// Indices of the scratch terminals, in order (the sidebar's bottom area).
 func scratchProjectIndices(_ projects: [Project]) -> [Int] {
     projects.indices.filter { projects[$0].scratch == true }
+}
+
+/// At load: a scratch tab comes back only while one of its terminals' sessions still runs (Restart detaches them, a crash
+/// leaves them; Quit ends them), and a scratch project left with no tabs is dropped.
+func keepLiveScratch(_ projects: inout [Project], alive: (PaneID) -> Bool) {
+    for i in projects.indices where projects[i].scratch == true {
+        projects[i].tabs.removeAll { !$0.root.leaves.contains { if case .terminal = $0.kind { alive($0.id) } else { false } } }
+    }
+    projects.removeAll { $0.scratch == true && $0.tabs.isEmpty }
 }
 
 /// Dragging visible row `from` to visible row `to` (`map`: visible row -> project index) moves that project to the
@@ -260,7 +269,7 @@ func readFile(_ url: URL, cap: Int) -> Data? {
             l.jira = JiraLinks(browse: "https://kwimpos.atlassian.net/browse/", projects: ["IN", "OPS", "MER", "ECOM", "MPOS", "PLAT", "BOP", "WS", "STOR", "MOD", "TES", "OMS", "CS", "CRISIS", "MS", "HELPDESK", "AIR", "PMI", "DS", "KIT", "BOSS", "MFA", "BIJA", "SHOP"])
         }
         let active = l.projects.indices.contains(l.activeProject) ? l.projects[l.activeProject].id : nil
-        l.projects.removeAll { $0.scratch == true }
+        keepLiveScratch(&l.projects) { FileManager.default.fileExists(atPath: Session.path($0)) }   // the host's socket: unlinked at every normal end
         // -1 = no project selected (every active one hidden); keep it rather than surfacing a hidden project.
         l.activeProject = l.projects.firstIndex { $0.id == active } ?? (l.activeProject < 0 || l.projects.isEmpty ? -1 : 0)
         normalizeWorkspaces(&l)
@@ -402,6 +411,14 @@ func modelSelfCheck() {
     let icon = NSBitmapImageRep(data: workspaceIconPNG(src)!)!
     assert(icon.pixelsWide == 128 && icon.pixelsHigh == 128)
     assert(scratchProjectIndices(withScratch) == [5] && scratchProjectIndices(projs).isEmpty)
+    // load: scratch tabs with a running session stay, the rest go, and so does a scratch project left empty
+    let live = PaneSpec(id: PaneID(), kind: .terminal(cwd: "/", launch: nil)), dead = PaneSpec(id: PaneID(), kind: .terminal(cwd: "/", launch: nil))
+    var s1 = scr, s2 = scr
+    s1.tabs = [Tab(id: UUID(), title: "a", root: .leaf(live), focused: nil), Tab(id: UUID(), title: "b", root: .leaf(dead), focused: nil)]
+    s2.id = UUID(); s2.tabs = [Tab(id: UUID(), title: "c", root: .leaf(dead), focused: nil)]
+    var atLoad = projs + [s1, s2]
+    keepLiveScratch(&atLoad) { $0 == live.id }
+    assert(atLoad.count == projs.count + 1 && atLoad.last!.tabs.map(\.title) == ["a"], "scratch at load: \(atLoad.map(\.name))")
     // p2 over p3, drag p3 to p2's right: they become side by side
     assert(tree.moving(p3.id, to: p2.id, .right) == .split(axis: .horizontal, ratio: 0.3, a: .leaf(p1),
                                                             b: .split(axis: .horizontal, ratio: 0.5, a: .leaf(p2), b: .leaf(p3))))

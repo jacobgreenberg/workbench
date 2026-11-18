@@ -12,7 +12,8 @@ private final class DividerSplitView: NSSplitView {
 /// or pill moves the pane (see SplitTreeView.drag). The glass sits in the strip, never over the terminal.
 @MainActor private final class PaneHeader: NSView {
     static let height: CGFloat = 36
-    private static let pillHeight: CGFloat = 24, inset: CGFloat = 10
+    private static let pillHeight: CGFloat = 24
+    static let inset: CGFloat = 10
     let id: PaneID
     let label = NSTextField(labelWithString: "")
     let dot = NSView()
@@ -197,6 +198,7 @@ extension SplitNode {
 }
 
 @MainActor final class SplitTreeView: NSView, NSSplitViewDelegate {
+    static let headerPillInset = PaneHeader.inset   // the header pill's distance from the pane's leading edge; the tab bar lines up with it
     var onRatiosChanged: ((SplitNode) -> Void)?
     var onMove: ((PaneID, PaneID, FocusDirection) -> Void)?   // pane dragged by its header onto a side of another
     var onHeaderClick: ((PaneID) -> Void)?

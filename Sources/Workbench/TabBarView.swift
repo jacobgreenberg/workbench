@@ -263,6 +263,9 @@ private final class TabScrollView: NSScrollView {
     static let startWidth: CGFloat = 240
     var maxWidth: CGFloat = startWidth { didSet { if maxWidth != oldValue { fit() } } }
     private lazy var barWidth = widthAnchor.constraint(equalToConstant: 0)
+    /// Space before the capsule, set by the owner so it starts under the pane header pill below.
+    var leadingInset: CGFloat = 0 { didSet { if leadingInset != oldValue { glassStart.constant = leadingInset; fit() } } }
+    private lazy var glassStart = glass.leadingAnchor.constraint(equalTo: leadingAnchor)
 
     private let stack = NSStackView()
     private let plus = HandButton.glass("plus", "New Tab", .large)
@@ -330,7 +333,7 @@ private final class TabScrollView: NSScrollView {
             inner.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             inner.heightAnchor.constraint(equalTo: scroll.contentView.heightAnchor),
             inner.widthAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.widthAnchor),
-            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassStart,
             glass.topAnchor.constraint(equalTo: topAnchor),
             glass.bottomAnchor.constraint(equalTo: bottomAnchor),
             glassEnd,
@@ -349,10 +352,15 @@ private final class TabScrollView: NSScrollView {
     @objc private func newTapped() { onNew?() }
     @objc private func moreTapped() {
         let menu = NSMenu()
-        for (i, item) in (last?.items ?? []).enumerated() {
+        let items = last?.items ?? [], extra = last?.extra ?? []
+        for (i, item) in (items + extra).enumerated() {
+            if i == items.count {
+                if i > 0 { menu.addItem(.separator()) }
+                menu.addItem(.sectionHeader(title: "Side Tabs"))
+            }
             let m = NSMenuItem(title: item.title, action: #selector(menuSelect(_:)), keyEquivalent: "")
             m.target = self
-            m.tag = i
+            m.tag = i   // past the tabs: an extra, reported to onSelect at that position
             m.state = i == selectedIndex ? .on : .off
             menu.addItem(m)
         }
@@ -382,17 +390,18 @@ private final class TabScrollView: NSScrollView {
 
     private func naturalWidth(_ widths: [CGFloat]) -> CGFloat {
         let tabs = widths.reduce(CGFloat(8)) { $0 + $1 + 2 } - (widths.isEmpty ? 0 : 2)
-        return (widths.isEmpty ? 0 : tabs + 8) + (parked ? 0 : plus.fittingSize.width)
+        return leadingInset + (widths.isEmpty ? 0 : tabs + 8) + (parked ? 0 : plus.fittingSize.width)
     }
 
     private func fit() {
         let plusWidth = parked ? 0 : plus.fittingSize.width
         let w = naturalWidth(buttons.map(\.preferredWidth))
-        more.isHidden = buttons.isEmpty || w <= maxWidth
+        more.isHidden = (buttons.isEmpty || w <= maxWidth) && last?.extra.isEmpty != false
+        let want = more.isHidden ? w : w + more.fittingSize.width + 8   // shown for the side tabs alone, it needs its own room
         let gap: CGFloat = parked ? 0 : 8
         glassEnd.constant = buttons.isEmpty ? 0 : more.isHidden ? gap : gap + more.fittingSize.width + 8
-        let floor = plusWidth + (more.isHidden ? 0 : more.fittingSize.width + 8 + 60)   // overflowing: keep a sliver of the tabs beside the buttons
-        barWidth.constant = max(min(w, maxWidth), floor)
+        let floor = leadingInset + plusWidth + (more.isHidden ? 0 : more.fittingSize.width + 8 + 60)   // overflowing: keep a sliver of the tabs beside the buttons
+        barWidth.constant = max(min(want, maxWidth), floor)
         barWidth.isActive = true
         invalidateIntrinsicContentSize()
     }
@@ -470,11 +479,13 @@ private final class TabScrollView: NSScrollView {
         return buttons.enumerated().first { $1.bounds.contains($1.convert(windowPoint, from: nil)) }.map { ($0, $1) }
     }
 
-    private var last: (items: [TabItem], selected: Int, theme: String)?
+    private var last: (items: [TabItem], extra: [TabItem], selected: Int, theme: String)?
 
-    func update(items newItems: [TabItem], selected: Int, theme: Theme) {
+    /// `extra`: tabs listed only in the All Tabs menu, under "Side Tabs" (the side group, when the window is too narrow
+    /// for it); positions past `newItems` (onSelect, `selected`) are theirs.
+    func update(items newItems: [TabItem], extra: [TabItem] = [], selected: Int, theme: Theme) {
         // Called on every title/status event of any pane; most change nothing visible here.
-        let state = (newItems, selected, theme.id)
+        let state = (newItems, extra, selected, theme.id)
         if let last, last == state { return }
         // An edit never outlives the tab it renames: a project switch, or a tab closing before it, would otherwise commit the name to
         // whatever tab now sits at that position.
