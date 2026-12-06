@@ -38,6 +38,31 @@ private struct Palette: Sendable {
     }
 }
 
+/// Every font a render uses, at one zoom. Made on main and handed to the render queue like the palette: a system font
+/// factory called on that queue once returned nil (it is declared nonnull), and the nil attribute crashed the text view
+/// at its next selection fix (2026-12-06).
+private struct Fonts: @unchecked Sendable {   // NSFont is immutable
+    let zoom: CGFloat   // indents scale by it too
+    let code, codeBold, inlineCode, spacer: NSFont
+    let text: [[NSFont]]   // [heading level][bold + 2 × italic]; headings are always bold
+}
+
+extension Fonts {   // in an extension, so tests keep the memberwise init
+    @MainActor init(zoom z: CGFloat) {
+        self.init(zoom: z,
+                  code: .monospacedSystemFont(ofSize: 12.5 * z, weight: .regular),
+                  codeBold: .monospacedSystemFont(ofSize: 12.5 * z, weight: .bold),
+                  inlineCode: .monospacedSystemFont(ofSize: 13 * z, weight: .regular),
+                  spacer: .systemFont(ofSize: 6 * z),
+                  text: [14, 26, 22, 18, 16, 14, 14].enumerated().map { level, size in
+                      (0..<4).map { v in
+                          let f = NSFont.systemFont(ofSize: size * z, weight: level > 0 || v & 1 == 1 ? .bold : .regular)
+                          return v & 2 == 0 ? f : NSFont(descriptor: f.fontDescriptor.withSymbolicTraits(.italic), size: 0) ?? f
+                      }
+                  })
+    }
+}
+
 /// Colors `text` (already in `out` at `offset`) by its tree-sitter highlights; later, more specific captures win.
 private func highlight(_ out: NSMutableAttributedString, at offset: Int, _ text: String, key: String, _ p: Palette) {
     guard text.utf16.count <= 256 << 10, let spans = Syntax.highlights(text, key: key) else { return }   // bigger files stay plain: highlighting costs ~170 bytes of memory per character (1 MB of Python: ~160 MB)
@@ -54,20 +79,20 @@ private struct Renderer: Sendable {
     let text: String
     let path: String
     let palette: Palette
-    let zoom: CGFloat
+    let fonts: Fonts
 
     /// Markdown is previewed; anything else is shown as code, highlighted when its language is known.
     func render() -> NSAttributedString {
         let url = URL(fileURLWithPath: path)
         guard !["md", "markdown"].contains(url.pathExtension.lowercased()) else {
-            var w = Walker(palette: palette, baseDir: url.deletingLastPathComponent(), z: zoom)
+            var w = Walker(palette: palette, baseDir: url.deletingLastPathComponent(), fonts: fonts)
             w.visit(Document(parsing: text))
             return w.out
         }
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 2
         let out = NSMutableAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 12.5 * zoom, weight: .regular),
+            .font: fonts.code,
             .foregroundColor: palette.body.ns,
             .paragraphStyle: style,
         ])
@@ -79,19 +104,15 @@ private struct Renderer: Sendable {
         let out = NSMutableAttributedString()
         let p: Palette
         let baseDir: URL
-        let z: CGFloat   // zoom: every font size and indent scales by it
+        let fonts: Fonts
+        var z: CGFloat { fonts.zoom }   // every indent scales by it
         var heading = 0, bold = false, italic = false, strike = false
         var quote = 0, listDepth = 0
         var link: URL?
 
-        init(palette: Palette, baseDir: URL, z: CGFloat) { p = palette; self.baseDir = baseDir; self.z = z }
+        init(palette: Palette, baseDir: URL, fonts: Fonts) { p = palette; self.baseDir = baseDir; self.fonts = fonts }
 
-        func font(size: CGFloat? = nil) -> NSFont {
-            let sizes: [CGFloat] = [14, 26, 22, 18, 16, 14, 14]
-            var f = NSFont.systemFont(ofSize: (size ?? sizes[heading]) * z, weight: heading > 0 || bold ? .bold : .regular)
-            if italic { f = NSFont(descriptor: f.fontDescriptor.withSymbolicTraits(.italic), size: 0) ?? f }   // NSFontManager is main-thread only
-            return f
-        }
+        func font() -> NSFont { fonts.text[heading][(bold ? 1 : 0) + (italic ? 2 : 0)] }
 
         func style(indent: CGFloat = 0, centered: Bool = false) -> NSParagraphStyle {
             let s = NSMutableParagraphStyle()
@@ -132,7 +153,7 @@ private struct Renderer: Sendable {
 
         mutating func visitInlineCode(_ c: InlineCode) {
             var a = attrs()
-            a[.font] = NSFont.monospacedSystemFont(ofSize: 13 * z, weight: .regular)
+            a[.font] = fonts.inlineCode
             a[.foregroundColor] = p.inlineCode.ns
             a[.backgroundColor] = p.codeBackground.ns
             add(c.code, a)
@@ -145,13 +166,13 @@ private struct Renderer: Sendable {
             let code = c.code.trimmingCharacters(in: .newlines)
             let start = out.length
             add(code + "\n", [
-                .font: NSFont.monospacedSystemFont(ofSize: 12.5 * z, weight: .regular),
+                .font: fonts.code,
                 .foregroundColor: p.body.ns,
                 .backgroundColor: p.codeBackground.ns,
                 .paragraphStyle: s,
             ])
             if let key = c.language.flatMap(Syntax.key(fence:)) { highlight(out, at: start, code, key: key, p) }
-            add("\n", [.font: NSFont.systemFont(ofSize: 6 * z)])
+            add("\n", [.font: fonts.spacer])
         }
 
         mutating func visitLink(_ l: Markdown.Link) {
@@ -187,15 +208,13 @@ private struct Renderer: Sendable {
         }
 
         mutating func visitTable(_ t: Markdown.Table) {
-            let mono = NSFont.monospacedSystemFont(ofSize: 12.5 * z, weight: .regular)
-            let bold = NSFont.monospacedSystemFont(ofSize: 12.5 * z, weight: .bold)
             func row(_ cells: [String], _ f: NSFont) {
                 var a = attrs()
                 a[.font] = f
                 add(cells.joined(separator: "\t│\t") + "\n", a)
             }
-            row(t.head.cells.map { $0.plainText }, bold)
-            for r in t.body.rows { row(r.cells.map { $0.plainText }, mono) }
+            row(t.head.cells.map { $0.plainText }, fonts.codeBold)
+            for r in t.body.rows { row(r.cells.map { $0.plainText }, fonts.code) }
         }
     }
 }
@@ -355,13 +374,13 @@ private final class FocusTextView: NSTextView {
         generation += 1
         renderInFlight = true; dirty = false   // this render reads the file afresh; older renders are superseded and never land
         latest.value.store(generation, ordering: .relaxed)
-        let gen = generation, path = path, palette = palette, latest = latest, zoom = zoom, scale = scrollScale
+        let gen = generation, path = path, palette = palette, latest = latest, fonts = Fonts(zoom: zoom), scale = scrollScale
         scrollScale = 1
         Self.renderQueue.async { [weak self] in
             guard latest.value.load(ordering: .relaxed) == gen else { return }
             let text = Self.load(path)
             guard latest.value.load(ordering: .relaxed) == gen else { return }
-            let result = Renderer(text: text, path: path, palette: palette, zoom: zoom).render()
+            let result = Renderer(text: text, path: path, palette: palette, fonts: fonts).render()
             guard latest.value.load(ordering: .relaxed) == gen else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -529,10 +548,21 @@ private final class FocusTextView: NSTextView {
     assert(pane.zoom == 1 && pane.generation == 1)   // rounds to the same 10% step: no re-render
     pane.setZoom(9)
     assert(pane.zoom == 3 && pane.generation == 2)   // clamped, rendered once
-    let small = Renderer(text: "# T\n\nbody `c`", path: "a.md", palette: Palette(Theme.all().first!), zoom: 1).render()
-    let big = Renderer(text: "# T\n\nbody `c`", path: "a.md", palette: Palette(Theme.all().first!), zoom: 2).render()
+    let small = Renderer(text: "# T\n\nbody `c`", path: "a.md", palette: Palette(Theme.all().first!), fonts: Fonts(zoom: 1)).render()
+    let big = Renderer(text: "# T\n\nbody `c`", path: "a.md", palette: Palette(Theme.all().first!), fonts: Fonts(zoom: 2)).render()
     let size = { (s: NSAttributedString, i: Int) in (s.attribute(.font, at: i, effectiveRange: nil) as! NSFont).pointSize }
     assert(size(big, 0) == 2 * size(small, 0) && size(big, big.length - 2) == 2 * size(small, small.length - 2))   // heading and inline code scale
+    // The render queue makes no fonts (a factory there once returned nil): every run's font is one handed in from main.
+    let marker = NSFont(name: "Courier", size: 7.75)!
+    let only = Fonts(zoom: 1, code: marker, codeBold: marker, inlineCode: marker, spacer: marker,
+                     text: Array(repeating: Array(repeating: marker, count: 4), count: 7))
+    for (text, path) in [("# H\n\n**b** _i_ `c`\n\n> q\n\n- l\n\n1. o\n\n```swift\nlet a = 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n", "a.md"),
+                         ("let a = 1\n", "x.swift"), ("plain\n", "x.txt")] {
+        let r = Renderer(text: text, path: path, palette: Palette(Theme.all().first!), fonts: only).render()
+        r.enumerateAttribute(.font, in: NSRange(location: 0, length: r.length)) { f, range, _ in
+            assert((f as? NSFont) === marker, "\(path) made its own font at \(range): \(String(describing: f))")
+        }
+    }
     // Right-click with a selection offers Read Aloud Selection, which hands over exactly the selected text.
     let sel = pane.scrollView.documentView as! NSTextView
     let click = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
@@ -608,7 +638,7 @@ private final class FocusTextView: NSTextView {
     let slow = dir.appendingPathComponent("\(UUID().uuidString).swift")
     let body = String((0..<6_000).map { "let value\($0) = \($0) + 42 // comment\n" }.joined())   // under the highlight cutoff: plain text renders too fast
     let t1 = Date()
-    _ = Renderer(text: body, path: slow.path, palette: Palette(theme), zoom: 1).render()
+    _ = Renderer(text: body, path: slow.path, palette: Palette(theme), fonts: Fonts(zoom: 1)).render()
     let renderTime = Date().timeIntervalSince(t1)
     assert(renderTime > 0.15, "the starvation check needs renders slower than the 100 ms throttle: \(renderTime) s")
     try? "let small = 1\n".write(to: slow, atomically: true, encoding: .utf8)   // renders fast: the throttle stays at 100 ms
@@ -659,7 +689,7 @@ private final class FocusTextView: NSTextView {
     host.contentView?.subviews.forEach { $0.removeFromSuperview() }
 
     // highlight colors are memoized per capture name: keywords still get the palette's keyword color, plain text the body color
-    let swift = Renderer(text: "let a = 1\nlet b = 2\n", path: "x.swift", palette: Palette(theme), zoom: 1).render()
+    let swift = Renderer(text: "let a = 1\nlet b = 2\n", path: "x.swift", palette: Palette(theme), fonts: Fonts(zoom: 1)).render()
     let colorAt = { (i: Int) in swift.attribute(.foregroundColor, at: i, effectiveRange: nil) as! NSColor }
     assert(colorAt(0) == colorAt(10) && colorAt(0) != colorAt(4))   // both `let`s alike, and unlike the identifier
 
