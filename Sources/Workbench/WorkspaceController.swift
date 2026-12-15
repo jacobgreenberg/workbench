@@ -346,6 +346,9 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             let w = WebPaneView(id: spec.id, url: url, background: theme.color("background"))
             w.onFocus = { [unowned self] id in paneFocused(id) }
             w.onTitle = { [unowned self] in setNeedsChrome() }
+            w.serverLog = { [unowned self, id = spec.id] in
+                locate(id).flatMap { store.layout.projects[$0.project] }.flatMap { $0.dashboard == url ? services.retry($0.id) : nil }
+            }
             v = w
         }
         views[spec.id] = v

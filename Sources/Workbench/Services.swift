@@ -5,7 +5,7 @@ import Foundation
 /// access (~/Documents, external drives) and survives a Workbench crash or Restart (reattached at launch). Output goes
 /// to Store.directory/services/<project id>.log, emptied at each start. Whatever ends it (exit, crash, kill) starts it
 /// again after 1 s, unless it ran under 10 s: a server that cannot start (port taken, bad command) stays down, and its
-/// log says why, until the command changes or the dashboard is opened again.
+/// log says why (shown on the dashboard's note), until the command changes, the dashboard is opened again or its Try again is clicked.
 @MainActor final class Services {
     struct Want: Equatable { let command: String; let cwd: String }
 
@@ -31,6 +31,15 @@ import Foundation
         gaveUp = gaveUp.filter { wanted[$0.key] == $0.value }   // closed, or command changed: may try again
         for (id, r) in running where wanted[id] != r.want { running[id] = nil; r.session.kill() }
         for (id, w) in wanted where running[id] == nil && gaveUp[id] == nil { start(id, w) }
+    }
+
+    /// A server that gave up: the end of its log (why it stopped), and it starts again. Its dashboard calls this when a
+    /// load fails, so the note says why, and Try again is a real retry. nil while it runs or when it has no server.
+    func retry(_ id: UUID) -> String? {
+        guard gaveUp.removeValue(forKey: id) != nil else { return nil }
+        let log = (try? String(contentsOf: Self.logs.appendingPathComponent(id.uuidString + ".log"), encoding: .utf8)) ?? ""
+        sync(wanted)   // start() empties the log: read first
+        return log.split(separator: "\n").suffix(12).joined(separator: "\n")
     }
 
     /// Quit ends every server; Restart (Session.keepOnClose) leaves them running for the next launch to reattach.

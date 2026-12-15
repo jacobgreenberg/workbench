@@ -8,6 +8,7 @@ import WebKit
     let address: String
     var onFocus: ((PaneID) -> Void)?
     var onTitle: (() -> Void)?
+    var serverLog: (() -> String?)?   // a load failed: why its dashboard server stopped (Services.retry), if it did
     private var titleWatch: NSKeyValueObservation?
 
     init(id: PaneID, url: String, background: NSColor) {
@@ -60,10 +61,10 @@ import WebKit
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        loadHTMLString(Self.unreachable(address, error.localizedDescription), baseURL: URL(string: address))
+        loadHTMLString(Self.unreachable(address, error.localizedDescription, log: serverLog?()), baseURL: URL(string: address))
     }
 
-    nonisolated static func unreachable(_ url: String, _ reason: String) -> String {
+    nonisolated static func unreachable(_ url: String, _ reason: String, log: String? = nil) -> String {
         func esc(_ s: String) -> String {
             s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: "\"", with: "&quot;")
@@ -72,7 +73,7 @@ import WebKit
         <html><body style="font: 13px -apple-system; color: #8a8a8a; background: transparent; display: flex; height: 90vh;
         align-items: center; justify-content: center; text-align: center">
         <div><div style="font-size: 15px; color: #c8c8c8">Nothing is answering at \(esc(url))</div>
-        <p>\(esc(reason))</p><a href="\(esc(url))" style="color: #6FD3E8">Try again</a></div></body></html>
+        <p>\(esc(reason))</p>\(log.map { "<p style=\"color: #c8c8c8\">Its server stopped. The end of its log:</p><pre style=\"text-align: left; white-space: pre-wrap; max-width: 80vw\">\(esc($0))</pre>" } ?? "")<a href="\(esc(url))" style="color: #6FD3E8">Try again</a></div></body></html>
         """
     }
 }
@@ -80,7 +81,9 @@ import WebKit
 #if DEBUG
 @MainActor func webPaneSelfCheck() {
     let page = WebPaneView.unreachable("http://x/?a=1&b=<2>", "refused \"now\"")
-    assert(page.contains("http://x/?a=1&amp;b=&lt;2>") && !page.contains("<2>") && page.contains("refused &quot;now&quot;"))
+    assert(page.contains("http://x/?a=1&amp;b=&lt;2>") && !page.contains("<2>") && page.contains("refused &quot;now&quot;") && !page.contains("<pre"))
+    let dead = WebPaneView.unreachable("http://x/", "refused", log: "cd: no such file <dir>")
+    assert(dead.contains("<pre") && dead.contains("no such file &lt;dir>"), "a stopped server's log is shown, escaped")
     let tree = SplitNode.leaf(PaneSpec(id: UUID(), kind: .web(url: "http://127.0.0.1:4747")))
     let back = try! JSONDecoder().decode(SplitNode.self, from: JSONEncoder().encode(tree))
     assert(back == tree)
