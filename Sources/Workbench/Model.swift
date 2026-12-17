@@ -220,8 +220,6 @@ struct Layout: Codable, Equatable, Sendable {
     var activeWorkspace: UUID? = nil
     var backupRemote: String? = nil   // git remote Backup syncs to (Settings > Backup; clone in Store.directory/sync); never exported
     var jira: JiraLinks? = nil   // ticket keys ⌘-click to the browse URL (Settings > Links); nil = off
-    var readAloudSpeed: Double? = nil   // Read Aloud playback rate (Edit > Read Aloud Speed); nil = 1×
-    var readAloudPitch: Double? = nil   // Read Aloud pitch multiplier (Settings > Read Aloud, "Tone"); nil = 1
 
     static let `default` = Layout(
         projects: [],

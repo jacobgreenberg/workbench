@@ -526,16 +526,6 @@ final class SurfaceView: NSView, @preconcurrency NSTextInputClient {
         endLinkHover(at: pos)
     }
 
-    /// The selected text; nil when nothing is selected.
-    var selectedText: String? {
-        guard let surface, !closed else { return nil }
-        var text = ghostty_text_s()
-        guard ghostty_surface_read_selection(surface, &text) else { return nil }
-        defer { ghostty_surface_free_text(surface, &text) }
-        let s = String(cString: text.text)
-        return s.isEmpty ? nil : s
-    }
-
     /// The link at `pos`. Ghostty finds links only with ⌘ held, so this hovers there as if it were: Ghostty reports
     /// the link synchronously and underlines it until `endLinkHover` hands back the real modifiers.
     func link(at pos: NSPoint) -> String? {

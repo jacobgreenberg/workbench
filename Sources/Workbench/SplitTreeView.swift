@@ -19,16 +19,8 @@ private final class DividerSplitView: NSSplitView {
     let dot = NSView()
     let pill = NSGlassEffectView()
     private let row = NSStackView()
-    /// Read Aloud for this pane and the shared speed, in a second capsule right of the pill (terminal panes only).
-    let controls = NSGlassEffectView()
-    let speakButton = HandButton(title: "", target: nil, action: nil)
-    let speedButton = HandButton(title: "1×", target: nil, action: nil)
-    private let controlRow = NSStackView()
-    var speakSymbol = ""
     var onClick: (() -> Void)?
     var onDrag: ((NSPoint, _ done: Bool) -> Void)?   // window point; done = mouse released
-    var onSpeak: (() -> Void)?
-    var onSpeed: (() -> Void)?
 
     init(id: PaneID) {
         self.id = id
@@ -58,55 +50,21 @@ private final class DividerSplitView: NSSplitView {
         pill.cornerRadius = Self.pillHeight / 2
         addSubview(pill)
 
-        for b in [speakButton, speedButton] {
-            b.isBordered = false
-            b.refusesFirstResponder = true
-            b.target = self
-            b.firstMouse = true
-        }
-        speakButton.action = #selector(speak)
-        speakButton.imagePosition = .imageOnly
-        speakButton.toolTip = "Read Aloud (⌥⌘S)"
-        speedButton.action = #selector(speed)
-        speedButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        speedButton.toolTip = "Read Aloud speed"
-        controlRow.spacing = 4
-        controlRow.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
-        controlRow.setViews([speakButton, speedButton], in: .leading)
-        controlRow.translatesAutoresizingMaskIntoConstraints = false
-        let controlInner = NSView()
-        controlInner.addSubview(controlRow)
-        NSLayoutConstraint.activate([
-            controlRow.leadingAnchor.constraint(equalTo: controlInner.leadingAnchor),
-            controlRow.trailingAnchor.constraint(equalTo: controlInner.trailingAnchor),
-            controlRow.centerYAnchor.constraint(equalTo: controlInner.centerYAnchor),
-        ])
-        controls.contentView = controlInner
-        controls.cornerRadius = Self.pillHeight / 2
-        addSubview(controls)
     }
-
-    @objc private func speak() { onSpeak?() }
-    @objc private func speed() { onSpeed?() }
 
     required init?(coder: NSCoder) { fatalError() }
 
     /// The pill hugs its content, up to the strip width minus the insets.
     override func layout() {
         super.layout()
-        let y = (bounds.height - Self.pillHeight) / 2, gap: CGFloat = 6
-        let cw = controls.isHidden ? 0 : controlRow.fittingSize.width
-        let w = min(row.fittingSize.width, max(0, bounds.width - 2 * Self.inset - (cw > 0 ? cw + gap : 0)))
+        let y = (bounds.height - Self.pillHeight) / 2
+        let w = min(row.fittingSize.width, max(0, bounds.width - 2 * Self.inset))
         pill.frame = NSRect(x: Self.inset, y: y, width: w, height: Self.pillHeight)
-        controls.frame = NSRect(x: pill.frame.maxX + gap, y: y, width: cw, height: Self.pillHeight)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let v = super.hitTest(point) else { return nil }
-        return v is NSButton ? v : self   // the strip and pill drag; the Read Aloud buttons click
-    }
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }   // the strip and pill drag
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
 
     override func mouseDown(with event: NSEvent) {
@@ -202,8 +160,6 @@ extension SplitNode {
     var onRatiosChanged: ((SplitNode) -> Void)?
     var onMove: ((PaneID, PaneID, FocusDirection) -> Void)?   // pane dragged by its header onto a side of another
     var onHeaderClick: ((PaneID) -> Void)?
-    var onSpeak: ((PaneID) -> Void)?   // a header's speaker button
-    var onSpeed: (() -> Void)?         // a header's speed button (one speed for all panes)
     private var headers: [PaneID: PaneHeader] = [:]
     private let dropIndicator = NSView()
     private var dragGhost: DragGhost?
@@ -278,10 +234,8 @@ extension SplitNode {
             v.translatesAutoresizingMaskIntoConstraints = true
             v.autoresizingMask = [.width, .height]
             leafViews[spec.id] = v
-            let header = PaneHeader(id: spec.id)   // a lone pane too: it holds the Read Aloud controls
+            let header = PaneHeader(id: spec.id)   // a lone pane too
             header.onClick = { [unowned self] in onHeaderClick?(spec.id) }
-            header.onSpeak = { [unowned self] in onSpeak?(spec.id) }
-            header.onSpeed = { [unowned self] in onSpeed?() }
             header.onDrag = { [unowned self] point, done in drag(spec.id, to: point, done: done) }
             headers[spec.id] = header
             return PaneFrame(header: header, content: v)
@@ -365,31 +319,9 @@ extension SplitNode {
     }
 
     /// Header titles, status dots and colours; cheap to call on every title change (only differences are applied).
-    #if DEBUG
-    /// Test harness: a header button's centre in window coordinates (speed button, else speaker); nil = no such header.
-    func headerButtonCenter(_ id: PaneID, speed: Bool) -> NSPoint? {
-        guard let h = headers[id], !h.controls.isHidden else { return nil }
-        let b = speed ? h.speedButton : h.speakButton
-        return b.convert(NSPoint(x: b.bounds.midX, y: b.bounds.midY), to: nil)
-    }
-    #endif
-
-    /// `speech`: the speaker button's symbol, nil = no Read Aloud controls (file and web panes); `speed`: the speed button's title.
-    func updateHeaders(focused: PaneID?, theme: Theme, status: (PaneID) -> PaneStatus, speech: (PaneID) -> String?, speed: String,
-                       title: (PaneID) -> String) {
+    func updateHeaders(focused: PaneID?, theme: Theme, status: (PaneID) -> PaneStatus, title: (PaneID) -> String) {
         for (id, h) in headers {
             let t = title(id), isFocused = id == focused
-            let symbol = speech(id)
-            if h.controls.isHidden != (symbol == nil) { h.controls.isHidden = symbol == nil; h.needsLayout = true }
-            if let symbol, h.speakSymbol != symbol {
-                h.speakSymbol = symbol
-                h.speakButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol == "speaker.wave.2" ? "Read Aloud" : "Stop Reading")?
-                    .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
-                h.needsLayout = true
-            }
-            if h.speedButton.title != speed { h.speedButton.title = speed; h.needsLayout = true }
-            h.controls.alphaValue = isFocused ? 1 : 0.8
-            for b in [h.speakButton, h.speedButton] { b.contentTintColor = isFocused ? .labelColor : .secondaryLabelColor }
             if h.label.stringValue != t { h.label.stringValue = t; h.needsLayout = true }
             if h.dot.isHidden != (status(id) == .idle) { h.needsLayout = true }
             styleStatusDot(h.dot, status(id), theme: theme)

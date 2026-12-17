@@ -9,9 +9,7 @@ if CommandLine.arguments.contains("--selfcheck") {
     agentsSelfCheck()
     controllerSelfCheck()
     transcriptSelfCheck()
-    speechTextSelfCheck()
     sessionSelfCheck()
-    MainActor.assumeIsolated { speakerSelfCheck() }
     print("selfcheck ok")
     exit(0)
 }

@@ -101,9 +101,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
     private var collapseObservation: NSKeyValueObservation?
     private let mainPane = NSView()   // the terminals' split item, toolbar strip included
     private weak var scratchItem: NSToolbarItem?   // badged with the open scratch tabs
-    private var speakingPane: PaneID?   // whose header shows Read Aloud's progress / stop
-    private static let readAloudSpeeds: [Double] = [1, 1.25, 1.5, 1.75, 2]
-    private var speechLookup = 0   // bumped per Read Aloud press: a transcript read that a later press overtook is dropped
 
     init(store: Store, runtime: Runtime) {
         self.store = store
@@ -144,9 +141,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             }
             return swallow ? nil : event
         }
-        Speaker.shared.onChange = { [weak self] in self?.speechChanged($0) }
-        Speaker.shared.rate = Float(store.layout.readAloudSpeed ?? 1)
-        Speaker.shared.pitch = Float(store.layout.readAloudPitch ?? 1)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -247,13 +241,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             render()
         }
         tree.onHeaderClick = { [unowned self] id in focus(id) }
-        tree.onSpeak = { [unowned self] id in
-            if Speaker.shared.state != .idle && speakingPane == id { stopReading() } else { readAloud(pane: id) }
-        }
-        tree.onSpeed = { [unowned self] in
-            let all = Self.readAloudSpeeds, i = all.firstIndex(of: store.layout.readAloudSpeed ?? 1) ?? 0
-            applyReadAloudSpeed(all[(i + 1) % all.count])
-        }
         findBar.onChange = { [unowned self] text in
             if transcript != nil { scheduleTranscriptSearch() } else { findSurface?.perform("search:\(text)") }
         }
@@ -338,7 +325,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             v = s
         case let .file(path):
             let m = FilePaneView(id: spec.id, path: path, theme: theme)
-            m.onReadAloud = { [unowned self, id = spec.id] text in speakSelection(text, pane: id) }
             m.onOpenLink = { [unowned self] url in open(url) }
             m.onFocus = { [unowned self] id in paneFocused(id) }
             v = m
@@ -626,12 +612,7 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
             parkedBar.update(items: side.map { items[$0] }, selected: side.firstIndex(of: project.activeTab) ?? -1, theme: theme)
             parkedItem?.isHidden = side.isEmpty
             fitTabBar()
-            let speechState = Speaker.shared.state, speaking = speakingPane
-            tree.updateHeaders(focused: focusedPane, theme: theme, status: { [status] in status[$0] ?? .idle }, speech: { id in
-                guard case .terminal? = spec(id)?.kind else { return nil }
-                guard id == speaking, speechState != .idle else { return "speaker.wave.2" }
-                return speechState == .loading ? "ellipsis" : "stop.fill"
-            }, speed: String(format: "%g×", store.layout.readAloudSpeed ?? 1)) { [titles] id in
+            tree.updateHeaders(focused: focusedPane, theme: theme, status: { [status] in status[$0] ?? .idle }) { [titles] id in
                 if let t = titles[id] { return t }
                 switch spec(id)?.kind {
                 case let .file(path)?: return (path as NSString).lastPathComponent
@@ -1142,14 +1123,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         new.target = self
         new.representedObject = [id]
         move.addItem(new)
-        if let text = surfaceView(for: id)?.selectedText {
-            let read = NSMenuItem(title: "Read Aloud Selection", action: #selector(readSelection(_:)), keyEquivalent: "")
-            read.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: nil)
-            read.target = self
-            read.representedObject = [id.uuidString, text]
-            move.insertItem(read, at: 0)
-            move.insertItem(.separator(), at: 1)
-        }
         return move
     }
 
@@ -1692,32 +1665,11 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
                   let b = try? Backup.decode(data), let rollback = try? Backup.saveCurrent(store.layout) else { return #"{"error":"bad backup"}"# }
             DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.restore(b, rollback: rollback) }
             return "{}"
-        case "speak":    // test harness: read the transcript at `path` aloud; replies with what is said
-            guard let path = msg["path"], let text = SpeechText.latest(URL(fileURLWithPath: path)) else { return #"{"error":"nothing to read"}"# }
-            Speaker.shared.speak(SpeechText.chunks(text))
-            return String(decoding: try! JSONSerialization.data(withJSONObject: ["text": text]), as: UTF8.self)
-        case "speak-stop":
-            stopReading()
-            return "{}"
-        case "speak-state":
-            return #"{"state":"\#(Speaker.shared.state)","speed":"\#(store.layout.readAloudSpeed ?? 1)","pitch":"\#(store.layout.readAloudPitch ?? 1)","cents":"\#(Int((Speaker.shared.playbackCents ?? 0).rounded()))"}"#
         case "settings":   // test harness: open Settings at `tab`; replies with its window number
             return #"{"window":\#((NSApp.delegate as? AppDelegate)?.openSettings(tab: msg["tab"] ?? "") ?? 0)}"#
         case "ask-dashboard":   // test harness: the active project's Dashboard… sheet; replies with the window number
             if let p = activeProjectIndex { askDashboard(p) }
             return #"{"window":\#(window?.windowNumber ?? 0)}"#
-        case "speak-tone":   // test harness: what Settings > Read Aloud > Tone does
-            applyReadAloudTone(Double(msg["pitch"] ?? "") ?? 1)
-            return "{}"
-        case "header-click":   // test harness: a real left click on a pane header's `button` (speak / speed), through window.sendEvent
-            guard let id = pane, let w = window, let at = tree.headerButtonCenter(id, speed: msg["button"] == "speed") else { return #"{"error":"no header button"}"# }
-            func event(_ type: NSEvent.EventType) -> NSEvent {
-                NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                   windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-            }
-            w.postEvent(event(.leftMouseUp), atStart: false)   // queued first: the button's tracking loop waits for it
-            w.sendEvent(event(.leftMouseDown))
-            return "{}"   // the button acts after this reply: read the result with speak-state
         case "action":   // test harness: run a menu action, e.g. "newTab:", without needing keyboard focus
             let sel = NSSelectorFromString(msg["name"] ?? "")
             guard responds(to: sel) else { return #"{"error":"unknown action"}"# }
@@ -1806,11 +1758,7 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
                 w.sendEvent(ev(.leftMouseDown, a))
             }
             return "{}"
-        case "select-all":   // test harness: select everything in a terminal pane
-            guard let id = pane, let v = surfaceView(for: id) else { return #"{"error":"unknown pane"}"# }
-            v.perform("select_all")
-            return #"{"selected":\#(v.selectedText != nil)}"#
-        case "menu":     // test harness: pick a pane's context menu entry (Move to Tab targets, Read Aloud Selection) by title
+        case "menu":     // test harness: pick a pane's context menu entry (Move to Tab targets) by title
             guard let id = pane, let move = paneMenu(id),
                   let item = move.item(withTitle: msg["item"] ?? ""), let action = item.action else { return #"{"error":"no item"}"# }
             NSApp.sendAction(action, to: item.target, from: item)
@@ -1941,76 +1889,6 @@ final class WorkspaceController: NSWindowController, NSWindowDelegate, RuntimeDe
         focus(leaves[(i + d + leaves.count) % leaves.count])
     }
     @objc func clearScreen(_ sender: Any?) { focusedPane.flatMap { surfaceView(for: $0) }?.perform("clear_screen") }
-    /// Every Stop (menu, pane header, test harness): stops playback and any reply still being looked up.
-    func stopReading() { speechLookup += 1; Speaker.shared.stop() }
-    /// Speaks the focused agent pane's latest reply, or the question it is waiting on; pressed while speaking, stops.
-    @objc func readAloud(_ sender: Any?) {
-        if Speaker.shared.state != .idle { return stopReading() }
-        guard let id = focusedPane else { return NSSound.beep() }
-        readAloud(pane: id)
-    }
-    /// Speaks `id`'s latest reply (or the question it waits on), replacing whatever is playing.
-    private func readAloud(pane id: PaneID) {
-        speechLookup += 1
-        guard surfaceView(for: id) != nil else { return NSSound.beep() }
-        Speaker.shared.prewarm()
-        let mine = speechLookup
-        let done: @Sendable @MainActor ([String]) -> Void = { [weak self] chunks in
-            guard let self, mine == speechLookup else { return }
-            guard !chunks.isEmpty else { return NSSound.beep() }
-            speakingPane = id
-            Speaker.shared.speak(chunks)
-        }
-        // Finding the transcript scans processes and disk: off main.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let chunks = Agents.transcript(for: id).flatMap(SpeechText.latest).map { SpeechText.chunks($0) } ?? []
-            DispatchQueue.main.async { MainActor.assumeIsolated { done(chunks) } }
-        }
-    }
-    /// Right-click > Read Aloud Selection (terminal and file panes): the selected text, replacing whatever is playing.
-    @objc func readSelection(_ sender: NSMenuItem) {
-        guard let o = sender.representedObject as? [String], o.count == 2 else { return }
-        speakSelection(o[1], pane: UUID(uuidString: o[0]))
-    }
-    func speakSelection(_ text: String, pane: PaneID?) {
-        speechLookup += 1   // a reply still being looked up must not replace it
-        let mine = speechLookup
-        Speaker.shared.prewarm()
-        // Cleaning and chunking a large selection is off main.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let chunks = SpeechText.chunks(SpeechText.selection(text))
-            DispatchQueue.main.async { MainActor.assumeIsolated {
-                guard let self, mine == self.speechLookup else { return }
-                guard !chunks.isEmpty else { return NSSound.beep() }
-                self.speakingPane = pane
-                Speaker.shared.speak(chunks)
-            } }
-        }
-    }
-    /// Edit > Read Aloud Speed: the item's tag is the speed in percent; takes effect mid-reply and is remembered.
-    @objc func setReadAloudSpeed(_ sender: NSMenuItem) { applyReadAloudSpeed(Double(sender.tag) / 100) }
-    func applyReadAloudSpeed(_ speed: Double) {
-        store.layout.readAloudSpeed = speed == 1 ? nil : speed
-        store.changed()
-        Speaker.shared.rate = Float(speed)
-        updateChrome()   // every header's speed button
-    }
-    /// Settings > Read Aloud > Tone: live, and remembered.
-    func applyReadAloudTone(_ pitch: Double) {
-        store.layout.readAloudPitch = pitch == 1 ? nil : pitch
-        store.changed()
-        Speaker.shared.pitch = Float(pitch)
-    }
-    /// Settings > Read Aloud > Preview: a short line in the current voice, tone and pace.
-    func previewReadAloud() {
-        speechLookup += 1   // a read still looking up its transcript must not replace the preview
-        speakingPane = nil
-        Speaker.shared.speak(["Hey. Okay, I found it: the crash was in the tab bar. I fixed it, and all the checks pass. Want me to commit?"])
-    }
-    private func speechChanged(_ state: Speaker.State) {
-        if state == .idle { speakingPane = nil }
-        updateChrome()   // the speaking pane's header button
-    }
     @objc func find(_ sender: Any?) {
         guard let id = focusedPane, let v = surfaceView(for: id) else { return }
         if findPane == id {
@@ -2104,13 +1982,8 @@ extension WorkspaceController {
 }
 
 extension WorkspaceController: NSMenuItemValidation {
-    /// Only checks the current Read Aloud speed (it also changes from the pane headers); every item stays enabled.
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(setReadAloudSpeed(_:)) {
-            item.state = Double(item.tag) / 100 == (store.layout.readAloudSpeed ?? 1) ? .on : .off
-        }
-        return true
-    }
+    /// Every item stays enabled.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool { true }
 }
 
 extension NSToolbarItem.Identifier {

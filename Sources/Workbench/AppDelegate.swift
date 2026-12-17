@@ -240,16 +240,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    /// 1× to 2×; each item's tag is its speed in percent.
-    private func readAloudSpeedMenu() -> NSMenu {
-        let m = NSMenu(title: "Read Aloud Speed")
-        for pct in [100, 125, 150, 175, 200] {
-            let i = NSMenuItem(title: String(format: "%g×", Double(pct) / 100), action: #selector(WorkspaceController.setReadAloudSpeed(_:)), keyEquivalent: "")
-            i.tag = pct   // checked by WorkspaceController.validateMenuItem
-            m.addItem(i)
-        }
-        return m
-    }
 
     private func arrow(_ c: Int) -> String { String(Character(UnicodeScalar(c)!)) }
 
@@ -290,9 +280,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             item("Find Next", #selector(w.findNext(_:)), "g"),
             item("Find Previous", #selector(w.findPrevious(_:)), "g", [.command, .shift]),
             item("Clear", #selector(w.clearScreen(_:)), "k"),
-            .separator(),
-            item("Read Aloud", #selector(w.readAloud(_:)), "s", [.command, .option]),
-            { let t = NSMenuItem(title: "Read Aloud Speed", action: nil, keyEquivalent: ""); t.submenu = readAloudSpeedMenu(); return t }(),
         ]))
         main.addItem(menu("View", [
             item("Toggle Sidebar", #selector(w.toggleProjectSidebar(_:)), "b"),
