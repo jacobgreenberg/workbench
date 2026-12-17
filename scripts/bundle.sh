@@ -41,8 +41,8 @@ fi
 # signature's designated requirement is the cdhash, which every build changes, so each build re-prompted.
 ID="${WORKBENCH_SIGN_ID:-$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')}"
 [ -n "$ID" ] || [ "$CONFIG" = debug ] || { echo "no valid Apple Development identity (privacy grants would reset); set WORKBENCH_SIGN_ID=- to sign ad hoc" >&2; exit 1; }
-codesign --force --sign "${ID:--}" --options runtime --identifier com.jgreenberg.workbench.host "$STAGE/Contents/Helpers/WorkbenchHost"   # its own privacy grants (Session.spawn disclaims)
-codesign --force --sign "${ID:--}" --options runtime "$STAGE"
+codesign --force --sign "${ID:--}" --options runtime --identifier com.jgreenberg.workbench.host --entitlements Resources/WorkbenchHost.entitlements "$STAGE/Contents/Helpers/WorkbenchHost"   # its own privacy grants (Session.spawn disclaims); audio-input: agents' mic (/voice), judged on the host under hardened runtime
+codesign --force --sign "${ID:--}" --options runtime --entitlements Resources/WorkbenchHost.entitlements "$STAGE"   # TCC attributes the host's mic requests to this bundle
 mv "$APP" "$APP.old" 2>/dev/null || true
 mv "$STAGE" "$APP"
 rm -rf "$APP.old"

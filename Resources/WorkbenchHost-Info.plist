@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.jgreenberg.workbench.host</string>
+	<key>CFBundleName</key>
+	<string>Workbench</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Agents running in Workbench panes use the microphone for voice dictation and voice calls.</string>
+</dict>
+</plist>

@@ -1,5 +1,6 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
 
 let package = Package(
     name: "Workbench",
@@ -32,7 +33,8 @@ let package = Package(
     ],
     targets: [
         .binaryTarget(name: "GhosttyKit", path: "vendor/GhosttyKit.xcframework"),
-        .executableTarget(name: "wbhost", path: "Sources/wbhost"),
+        // Embedded Info.plist: the host is the responsible process for every pane, so macOS asks for the agents' mic under its name.
+        .executableTarget(name: "wbhost", path: "Sources/wbhost", linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Resources/WorkbenchHost-Info.plist").path])]),
         .executableTarget(
             name: "Workbench",
             dependencies: [
